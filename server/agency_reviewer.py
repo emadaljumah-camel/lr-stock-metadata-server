@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
+import httpx
 from PIL import Image, ImageDraw, ImageFont
 
 from .config import int_setting, setting
@@ -18,6 +20,7 @@ from .photo_metadata_adapter import (
     create_resized_jpeg,
     encode_image_to_base64,
     normalize_agency_routing_thresholds,
+    normalize_lm_studio_base_url,
 )
 from .structured_model import (
     FailureCallback,
@@ -30,6 +33,12 @@ AGENCY_REVIEW_SCHEMA_VERSION = 6
 DEFAULT_MODEL_MAX_ATTEMPTS = 3
 DEFAULT_MODEL_RETRY_MAX_TOKENS = 8000
 COMMERCIAL_RECOVERY_MAX_ATTEMPTS = DEFAULT_MODEL_MAX_ATTEMPTS
+DEFAULT_AGENCY_TEMPERATURE = 0.1
+DEFAULT_AGENCY_RETRY_TEMPERATURE = 0.0
+
+
+class AgencyReviewConfigurationError(RuntimeError):
+    """Raised when an agency-review configuration value is invalid."""
 
 
 def _bool_setting(path: str, default: bool, *env_names: str) -> bool:
@@ -44,6 +53,39 @@ def _float_setting(path: str, default: float, *env_names: str) -> float:
         return float(setting(path, default, *env_names))
     except (TypeError, ValueError):
         return default
+
+
+def _read_agency_temperature(path: str, default: float) -> float:
+    raw = setting(path, default)  # YAML only; no environment override.
+    if isinstance(raw, bool):
+        raise AgencyReviewConfigurationError(
+            f"Invalid {path} value {raw!r}: expected a number."
+        )
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise AgencyReviewConfigurationError(
+            f"Invalid {path} value {raw!r}: expected a number."
+        ) from None
+    if not math.isfinite(value):
+        raise AgencyReviewConfigurationError(
+            f"Invalid {path} value {raw!r}: expected a finite number."
+        )
+    return value
+
+
+def _agency_temperatures(is_local: bool) -> tuple[float, float]:
+    if not is_local:
+        return DEFAULT_AGENCY_TEMPERATURE, DEFAULT_AGENCY_RETRY_TEMPERATURE
+    return (
+        _read_agency_temperature(
+            "metadata.agency_review.temperature", DEFAULT_AGENCY_TEMPERATURE
+        ),
+        _read_agency_temperature(
+            "metadata.agency_review.retry_temperature",
+            DEFAULT_AGENCY_RETRY_TEMPERATURE,
+        ),
+    )
 
 
 def _decision_response_format(
@@ -751,6 +793,8 @@ def _call_review_model(
             ]
         )
     expected_ids = [item.photo_id for item in window]
+    local = _uses_lm_studio_provider(client)
+    temperature, retry_temperature = _agency_temperatures(local)
     return call_structured_completion(
         client=client,
         model=model,
@@ -771,6 +815,9 @@ def _call_review_model(
         max_attempts=max_attempts,
         max_tokens=4000,
         retry_max_tokens=retry_max_tokens,
+        omit_max_tokens=local,
+        temperature=temperature,
+        retry_temperature=retry_temperature,
         on_failure=diagnostics,
     )
 
@@ -813,6 +860,8 @@ def _call_commercial_recovery_model(
             ]
         )
     expected_ids = [item.photo_id for item in window]
+    local = _uses_lm_studio_provider(client)
+    temperature, retry_temperature = _agency_temperatures(local)
     return call_structured_completion(
         client=client,
         model=model,
@@ -832,8 +881,62 @@ def _call_commercial_recovery_model(
         max_attempts=max_attempts,
         max_tokens=3000,
         retry_max_tokens=retry_max_tokens,
+        omit_max_tokens=local,
+        temperature=temperature,
+        retry_temperature=retry_temperature,
         on_failure=diagnostics,
     )
+
+
+def _canonical_lm_studio_endpoint(value: str) -> str | None:
+    """Return the SDK-normalized form of an LM Studio HTTP endpoint.
+
+    The OpenAI SDK parses its base URL with ``httpx.URL``, which lowercases
+    scheme and hostname, drops explicit default ports (``80`` for HTTP and
+    ``443`` for HTTPS) and keeps a trailing slash. Canonicalizing both the
+    configured and client URLs through the same class makes equivalent
+    spellings compare equal. Nondefault ports, hosts and paths otherwise
+    remain exact, so genuinely different endpoints are never conflated.
+    """
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    prepared = normalize_lm_studio_base_url(raw)
+    try:
+        url = httpx.URL(prepared)
+    except (httpx.InvalidURL, ValueError):
+        return None
+    if not url.scheme or not url.host:
+        return None
+    return str(url)
+
+
+def _uses_lm_studio_provider(client) -> bool:
+    """Return True when the client targets the configured LM Studio endpoint.
+
+    Identification compares canonical endpoint identities rather than raw
+    strings, so an equivalent configured spelling (case or trailing slash)
+    matches the URL the SDK serializes. It uses the app's existing LM Studio
+    provider configuration (``models.lm_studio_base_url``), not model names
+    or a blanket loopback rule, so requests aimed at any other provider keep
+    their app-supplied token budgets.
+    """
+    raw_base_url = getattr(client, "base_url", None)
+    if raw_base_url is None:
+        return False
+    client_endpoint = _canonical_lm_studio_endpoint(str(raw_base_url))
+    if client_endpoint is None:
+        return False
+    configured_endpoint = _canonical_lm_studio_endpoint(
+        str(
+            setting(
+                "models.lm_studio_base_url",
+                DEFAULT_LM_STUDIO_BASE_URL,
+                "LM_STUDIO_BASE_URL",
+            )
+        )
+    )
+    return client_endpoint == configured_endpoint
 
 
 def _call_dedup_model(
@@ -889,6 +992,8 @@ def _call_dedup_model(
             ]
         )
     expected_ids = [item.photo_id for item in window]
+    local = _uses_lm_studio_provider(client)
+    temperature, retry_temperature = _agency_temperatures(local)
     proposed = call_structured_completion(
         client=client,
         model=model,
@@ -913,6 +1018,9 @@ def _call_dedup_model(
         max_attempts=max_attempts,
         max_tokens=8000,
         retry_max_tokens=retry_max_tokens,
+        omit_max_tokens=local,
+        temperature=temperature,
+        retry_temperature=retry_temperature,
         on_failure=diagnostics,
     )
     return _confirm_global_duplicate_groups(
@@ -1047,6 +1155,8 @@ def _call_duplicate_confirmation_model(
             ]
         )
     expected_ids = [item.photo_id for item in group]
+    local = _uses_lm_studio_provider(client)
+    temperature, retry_temperature = _agency_temperatures(local)
     return call_structured_completion(
         client=client,
         model=model,
@@ -1069,6 +1179,9 @@ def _call_duplicate_confirmation_model(
         max_attempts=max_attempts,
         max_tokens=4000,
         retry_max_tokens=retry_max_tokens,
+        omit_max_tokens=local,
+        temperature=temperature,
+        retry_temperature=retry_temperature,
         on_failure=diagnostics,
     )
 

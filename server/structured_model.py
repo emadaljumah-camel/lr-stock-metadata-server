@@ -16,7 +16,7 @@ class StructuredModelFailure:
     max_attempts: int
     error: str
     finish_reason: str | None
-    max_tokens: int
+    max_tokens: int | None
     raw_response: str
 
     def to_dict(self) -> dict[str, Any]:
@@ -59,16 +59,24 @@ def call_structured_completion(
     max_attempts: int = 3,
     max_tokens: int = 4000,
     retry_max_tokens: int | None = None,
+    omit_max_tokens: bool = False,
     temperature: float = 0.1,
+    retry_temperature: float = 0.0,
     on_failure: FailureCallback | None = None,
 ) -> T:
-    """Call an OpenAI-compatible model until valid structured output is returned."""
+    """Call an OpenAI-compatible model until valid structured output is returned.
+
+    When ``omit_max_tokens`` is set, no ``max_tokens`` field is sent and the
+    server manages the generation budget. Retry budget escalation is skipped
+    and failure diagnostics report ``max_tokens`` as ``None``. The first
+    attempt uses ``temperature``; later attempts use ``retry_temperature``.
+    """
 
     attempts = max(1, max_attempts)
     expanded_tokens = max(max_tokens, retry_max_tokens or max_tokens)
     failures: list[StructuredModelFailure] = []
     correction: str | None = None
-    token_budget = max_tokens
+    token_budget: int | None = None if omit_max_tokens else max_tokens
 
     for attempt in range(1, attempts + 1):
         attempt_messages = list(messages)
@@ -86,13 +94,15 @@ def call_structured_completion(
         raw = ""
         finish_reason: str | None = None
         try:
-            response = client.chat.completions.create(
-                model=model,
-                messages=attempt_messages,
-                max_tokens=token_budget,
-                temperature=temperature if attempt == 1 else 0.0,
-                response_format=response_format,
-            )
+            request_kwargs: dict[str, Any] = {
+                "model": model,
+                "messages": attempt_messages,
+                "temperature": temperature if attempt == 1 else retry_temperature,
+                "response_format": response_format,
+            }
+            if token_budget is not None:
+                request_kwargs["max_tokens"] = token_budget
+            response = client.chat.completions.create(**request_kwargs)
             choice = response.choices[0]
             finish_value = getattr(choice, "finish_reason", None)
             finish_reason = str(finish_value) if finish_value is not None else None
@@ -117,7 +127,7 @@ def call_structured_completion(
                     on_failure(failure.to_dict())
                 except Exception:
                     pass
-            if finish_reason == "length":
+            if finish_reason == "length" and not omit_max_tokens:
                 token_budget = expanded_tokens
             correction = str(exc)[:500]
 

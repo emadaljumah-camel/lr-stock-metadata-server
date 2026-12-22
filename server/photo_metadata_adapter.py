@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import time
@@ -34,6 +35,13 @@ DEFAULT_HYBRID_METADATA_MODEL = (
     or str(setting("models.hybrid_local_fact_model", "", "HYBRID_LOCAL_FACT_MODEL"))
     or DEFAULT_LM_STUDIO_MODEL
 ).strip()
+DEFAULT_HYBRID_METADATA_TEMPERATURE = 0.2
+
+
+class MetadataConfigurationError(RuntimeError):
+    """Raised when a metadata configuration value is invalid."""
+
+
 DEFAULT_CLOUD_PROVIDER = str(setting("models.fallback_provider", "gemini", "PHOTO_METADATA_FALLBACK_PROVIDER")).strip().lower()
 ALLOW_CLOUD_FALLBACK = str(setting("models.allow_cloud_fallback", False, "PHOTO_METADATA_ALLOW_CLOUD_FALLBACK")).strip().lower() in ("1", "true", "yes", "on")
 GEMINI_MODEL_NAME = str(setting("models.gemini_model", "gemini-3-flash-preview", "GEMINI_MODEL")).strip()
@@ -655,10 +663,33 @@ Return only valid JSON with this exact schema:
 """.strip()
 
 
+def read_hybrid_metadata_temperature() -> float:
+    raw = setting(
+        "models.hybrid_metadata_temperature",
+        DEFAULT_HYBRID_METADATA_TEMPERATURE,
+    )
+    if isinstance(raw, bool):
+        raise MetadataConfigurationError(
+            f"Invalid models.hybrid_metadata_temperature value {raw!r}: expected a number."
+        )
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise MetadataConfigurationError(
+            f"Invalid models.hybrid_metadata_temperature value {raw!r}: expected a number."
+        ) from None
+    if not math.isfinite(value):
+        raise MetadataConfigurationError(
+            f"Invalid models.hybrid_metadata_temperature value {raw!r}: expected a finite number."
+        )
+    return value
+
+
 def call_hybrid_local_lm_for_metadata(client, metadata_model: str, image_path: Path, base_folder: Path, gps_lat: float, gps_lon: float, date_str: str, agency_style: str, agency_routing_thresholds=None, log_func=None, exif_data=None):
     metadata_model = (metadata_model or "").strip()
     if not metadata_model:
         return None, "hybrid_local_metadata_model_missing", "Hybrid Local LM metadata model id is empty."
+    temperature = read_hybrid_metadata_temperature()
     if log_func:
         log_func(f"Hybrid Local LM ({metadata_model}): preparing image.")
     resized_path = create_resized_jpeg(image_path, base_folder)
@@ -683,8 +714,7 @@ def call_hybrid_local_lm_for_metadata(client, metadata_model: str, image_path: P
                     ],
                 },
             ],
-            max_tokens=6000,
-            temperature=0.2,
+            temperature=temperature,
         )
         raw = _chat_response_text(response)
         if not raw:
