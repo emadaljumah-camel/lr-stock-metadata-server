@@ -26,10 +26,10 @@ download and apply the finished metadata.
 
 | Component | Requirement and evidence |
 |---|---|
-| Lightroom | Lightroom Classic, separately installed and licensed. The plug-in declares SDK/minimum 6.0 and version 1.1.0. No tested Lightroom release matrix is established. |
+| Lightroom | Lightroom Classic, separately installed and licensed. The plug-in declares SDK/minimum 6.0 and version 1.2.0. No tested Lightroom release matrix is established. |
 | Python | Source uses Python 3.10+ syntax. The existing Windows Python 3.14.4 environment passed 43 mocked/unit tests during this documentation review; other versions were not tested in this review. |
 | Model server | LM Studio or a compatible OpenAI-style endpoint with an image-capable model loaded. Model IDs are configurable, not a tested compatibility list. |
-| Photos | Lightroom must be able to export JPEG previews with readable GPS EXIF. The current metadata path rejects previews without GPS. |
+| Photos | Every submitted photo needs GPS in the catalog, and Lightroom must export JPEG previews with readable GPS EXIF. The server rejects previews without GPS. |
 | Network | Model server access plus configured location lookups. Disabling cloud AI fallback does not make the pipeline offline. |
 
 Model weights and inference runtimes are not bundled. Hardware requirements
@@ -161,6 +161,8 @@ Use a backed-up test photo with readable GPS and a correct capture date.
 1. Select the photo in Lightroom's Library module.
 2. Run **Library > Plug-in Extras > Generate Stock Metadata**.
 3. Choose **Overwrite** or **Skip Existing** in the metadata prompt.
+   If any photo to be submitted has no readable GPS, the plug-in lists up to
+   20 filenames and stops; nothing is exported or submitted.
 4. Wait for the job-queued acknowledgment. No catalog metadata is changed by
    submission.
 5. Keep the server and model running. After acknowledged submission, Lightroom
@@ -186,17 +188,24 @@ application command, not a read-only preview.
 | Instructions | Replaced by the generated agency-routing tag |
 | Editorial/commercial | Returned classification; do not infer a dedicated Lightroom release field was updated |
 
-**Skip Existing** excludes photos having a title, caption, or keyword at
-submission time. Instructions alone do not trigger that test. **Overwrite**
-allows those photos into the job, but keywords are still added rather than
-replaced. The prompt's wording is broader than the actual keyword behavior.
+**Skip Existing** excludes a photo only when, at submission time, it has all of
+these: a title, a caption, at least one keyword, and one of the four
+[agency routing tags](#agency-routing) in Instructions. Other Instructions text
+does not count as routing. A photo missing any of the four is submitted, and its
+title, caption, and Instructions are replaced, including any you wrote by hand.
+**Overwrite** submits every selected photo. In both cases keywords are added
+rather than replaced.
+If Lightroom returns an error while reading these fields, **Skip Existing**
+stops with "Could not read existing metadata." and submits nothing.
 
 The plug-in does not write GPS, capture date, city, country, releases, or Develop
-adjustments back to Lightroom. Location/date context contributes to generated
-text. It does not submit files to Getty, Adobe Stock, or Shutterstock.
+adjustments back to Lightroom. The location looked up from preview GPS and the
+preview's capture date contribute to generated text. It does not submit files to
+Getty, Adobe Stock, or Shutterstock.
 
-The current hybrid path requires GPS extracted from the preview itself;
-passing context coordinates is not a substitute for missing preview EXIF.
+The plug-in sends only a photo ID, filename, and preview for each photo, not
+camera or catalog location fields. The server reads GPS and date from the
+preview itself.
 Previews are JPEG, exported into a 1200-by-1200 bounding box with metadata
 preservation requested. Original-format eligibility depends on Lightroom
 export; there is no documented complete source-format matrix or dedicated
@@ -267,10 +276,12 @@ all catalog metadata.
 
 ## Updating an installation
 
-1. Finish the active job or resolve it before updating. Stop the server and
-   close/reload Lightroom as appropriate.
-2. Back up the catalog, private YAML, configured job directories, local
-   plug-in state, and any required API upload artifacts.
+1. Finish the active job or delete it before updating. Stop the server and
+   close/reload Lightroom as appropriate. Update the server and plug-in
+   together: version 1.2.0 removed the photo `context` field, so unfinished jobs
+   created by 1.1.0 cannot be resumed.
+2. Back up the catalog, private YAML, configured job directories, and local
+   plug-in state.
 3. Check `git status --short` and preserve local edits. For a clean checkout,
    use `git pull --ff-only`; do not discard changes to force an update.
 4. Keep the existing virtual environment and run
@@ -292,9 +303,11 @@ Keep backups and avoid mixing server/plug-in versions during an active job.
 |---|---|
 | Cannot connect | Match plug-in URL to server port 8003, not the initial 8008 default |
 | Environment setting ignored | Nonempty YAML takes precedence; check selected config and restart |
-| Missing GPS error | Verify exported preview contains GPS EXIF; context alone is insufficient |
+| Photos without GPS warning | Run Fill Missing Location Metadata or remove the listed photos, then submit again |
+| Server reports missing GPS | Verify the exported preview contains GPS EXIF |
+| Could not read existing metadata | Lightroom returned a read error; nothing was submitted |
 | Health works but generation fails | Check model ID, image support, GPS, location lookups, and server errors |
-| Existing photos skipped | Choose Overwrite deliberately; Skip Existing tests title/caption/keywords |
+| Existing photos skipped | Skip Existing skips only photos with title, caption, keywords and agency routing; choose Overwrite to include them |
 | Metadata unchanged after submission | Run Check Job Status / Apply Results |
 | Stuck active job | Recover/check it; failed/interrupted jobs offer resume or confirmed deletion |
 | Apply error | Inspect partial writes; cached results can be retried without regeneration |
@@ -310,11 +323,10 @@ See [SECURITY.md](SECURITY.md) before sharing data or enabling network access.
 Run the automated suites from the repository root:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer -q
+.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter -q
 ```
 
-These use mocks and synthetic fixtures. The separate `server/test_client.py`
-is a manual live-server utility, not a self-contained unit suite.
+These use mocks and synthetic fixtures.
 See [CONTRIBUTING.md](CONTRIBUTING.md), [server API documentation](server/README.md),
 and [plug-in guide](lightroom-plugin/LRStockMetadata.lrplugin/README.md).
 

@@ -29,12 +29,18 @@ and [security limits](../../SECURITY.md).
 Select test photos, then run
 **Library > Plug-in Extras > Generate Stock Metadata**.
 
-- Choose **Overwrite** to include photos even when metadata exists.
-- Choose **Skip Existing** to exclude photos with any title, caption, or keyword.
-  Existing Instructions alone do not trigger this skip.
+- Choose **Overwrite** to submit every selected photo.
+- Choose **Skip Existing** to exclude only photos that have all of: a title, a
+  caption, at least one keyword, and agency routing. Agency routing means
+  Instructions contains exactly `agency:getty_editorial`,
+  `agency:getty_commercial`, `agency:adobe_shutterstock`, or
+  `agency:shutterstock_editorial` (surrounding spaces are ignored). A photo
+  missing any of these is submitted. If Lightroom returns an error while reading
+  these fields, nothing is exported or submitted.
+- Every photo to be submitted needs GPS. Otherwise the plug-in lists up to 20
+  filenames and a count of the rest, and exports and submits nothing. Run Fill
+  Missing Location Metadata or remove those photos.
 - JPEG previews preserve metadata and use a 1200-by-1200 export bounding box.
-- The current server path needs readable GPS in each preview, not merely
-  coordinates in an API context object.
 - Wait for a successful queued acknowledgment before disconnecting.
 - Keep the backend and model running while Lightroom is disconnected.
 
@@ -62,8 +68,7 @@ metadata types are checked before application.
 ## What changes in Lightroom
 
 Title, caption, and Instructions are overwritten. Generated keywords are
-added; existing keywords are not removed. The submission prompt mentions
-overwriting keywords, but the actual application code adds them.
+added; existing keywords are not removed.
 
 Agency routing is written as an `agency:...` Instructions tag. Location,
 capture date, release fields, and editorial/commercial flags are not written
@@ -94,8 +99,9 @@ avoid mixing plug-in/server versions during active work. See
 
 ## Privacy
 
-Local manifests can contain catalog paths, original filenames, IDs, and
-capture/location context. Previews can include embedded GPS. The server can
+Local manifests can contain catalog paths, original file paths, filenames, and
+IDs. Manifests from earlier versions can also contain capture/location fields.
+Previews can include embedded GPS. The server can
 contact location services even with cloud AI fallback disabled.
 
 Do not attach catalogs, previews, raw job results, or unreviewed diagnostics

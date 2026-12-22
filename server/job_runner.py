@@ -95,7 +95,6 @@ class JobRunner:
             metadata = generate_metadata_for_image(
                 str(self.store.preview_path(job_id, photo.photo_id)),
                 photo.original_filename,
-                photo.context,
             )
             result = JobPhotoResult(photo_id=photo.photo_id, **metadata)
             self.store.save_checkpoint(job_id, result)

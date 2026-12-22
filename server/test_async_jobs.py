@@ -3,6 +3,10 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
+import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -245,6 +249,64 @@ class JobEndpointTests(unittest.TestCase):
             response = client.delete("/jobs/running-job")
         self.assertEqual(response.status_code, 409)
 
+    def test_job_containing_context_is_rejected(self) -> None:
+        payload = job_request("context-job").model_dump(mode="json")
+        payload["photos"][0]["context"] = {}
+        with TestClient(main.app) as client:
+            response = client.post("/jobs", json=payload)
+        self.assertEqual(response.status_code, 422)
+        self.assertFalse(main.JOB_STORE.exists("context-job"))
+
+    def test_synchronous_endpoints_are_removed(self) -> None:
+        with TestClient(main.app) as client:
+            for route in ("/generate-metadata", "/generate-metadata-json"):
+                with self.subTest(route=route):
+                    self.assertEqual(client.post(route, json={}).status_code, 404)
+
+
+class ContractDefaultTests(unittest.TestCase):
+    def test_default_plugin_version_matches_plugin(self) -> None:
+        self.assertEqual(job_request().plugin_version, "1.2.0")
+
+    def test_runner_passes_only_preview_and_filename_to_adapter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JobStore(Path(tmp))
+            runner = JobRunner(store, 1, logging.getLogger("test-job-runner"))
+            job_id, _ = store.create_job(job_request())
+            with (
+                patch(
+                    "server.job_runner.generate_metadata_for_image",
+                    return_value=METADATA,
+                ) as generate,
+                patch(
+                    "server.job_runner.review_agency_assignments",
+                    side_effect=lambda **kwargs: kwargs["results"],
+                ),
+            ):
+                runner.process(job_id)
+            runner.executor.shutdown(wait=True)
+            generate.assert_called_once_with(
+                str(store.preview_path(job_id, "photo-1")), "one.jpg"
+            )
+
+    def test_existing_yaml_with_upload_dir_still_loads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.yaml"
+            config_path.write_text(
+                'server:\n  port: 8123\n  upload_dir: "_uploads"\n', encoding="utf-8"
+            )
+            env = {**os.environ, "LR_METADATA_CONFIG": str(config_path)}
+            completed = subprocess.run(
+                [sys.executable, "-c", "import server.config as c; print(c.PORT)"],
+                cwd=str(Path(__file__).resolve().parents[1]),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        self.assertEqual(completed.returncode, 0, completed.stderr[-800:])
+        self.assertEqual(completed.stdout.strip(), "8123")
+
 
 class LightroomAsyncContractTests(unittest.TestCase):
     @classmethod
@@ -254,6 +316,68 @@ class LightroomAsyncContractTests(unittest.TestCase):
         cls.check_source = (plugin / "CheckJobStatus.lua").read_text(encoding="utf-8")
         cls.client_source = (plugin / "JobClient.lua").read_text(encoding="utf-8")
         cls.info_source = (plugin / "Info.lua").read_text(encoding="utf-8")
+
+    def test_metadata_reads_allow_yielding_and_use_the_right_keys(self) -> None:
+        for source in (self.submit_source, self.check_source):
+            self.assertNotRegex(source, r"(?<!LrTasks\.)\bpcall\(function\(\) return (photo|catalog):")
+        self.assertIn('readFormatted(photo, "title")', self.submit_source)
+        self.assertIn('readFormatted(photo, "caption")', self.submit_source)
+        self.assertIn('readRaw(photo, "keywords")', self.submit_source)
+        self.assertIn('readRaw(photo, "gps")', self.submit_source)
+        self.assertIn('getMeta(photo, "uuid")', self.submit_source)
+        self.assertIn('local photoId = "photo-" .. tostring(photo.localIdentifier or index)', self.submit_source)
+        self.assertIn("LrTasks.pcall(function() return catalog:findPhotoByUuid", self.check_source)
+        self.assertIn("wantedByLocalId", self.check_source)
+
+    def test_skip_existing_reads_only_when_not_overwriting_and_stops_on_error(self) -> None:
+        self.assertEqual(self.submit_source.count("hasCompleteMetadata(photo)"), 2)
+        self.assertIn("if not overwrite then\n            complete = hasCompleteMetadata(photo)", self.submit_source)
+        self.assertIn('readFormatted(photo, "instructions")', self.submit_source)
+        self.assertIn(
+            "if not (titleOk and captionOk and keywordsOk and instructionsOk) then return nil end",
+            self.submit_source,
+        )
+        self.assertIn("Could not read existing metadata.", self.submit_source)
+        self.assertIn('"Overwrite",\n        "Cancel",\n        "Skip Existing"\n    )', self.submit_source)
+        self.assertIn('if choice ~= "ok" and choice ~= "other" then return end', self.submit_source)
+
+    def test_skip_existing_requires_all_four_fields(self) -> None:
+        self.assertIn(
+            "return not isBlank(title)\n"
+            "        and not isBlank(caption)\n"
+            "        and #(keywords or {}) > 0\n"
+            "        and isAgencyTag(instructions)\nend",
+            self.submit_source,
+        )
+
+    def test_only_the_four_agency_tags_count_as_routing(self) -> None:
+        table = self.submit_source.split("local AGENCY_TAGS = {", 1)[1].split("}", 1)[0]
+        self.assertEqual(
+            sorted(re.findall(r'\["([^"]*)"\] = true', table)),
+            [
+                "agency:adobe_shutterstock",
+                "agency:getty_commercial",
+                "agency:getty_editorial",
+                "agency:shutterstock_editorial",
+            ],
+        )
+        self.assertIn(
+            'AGENCY_TAGS[tostring(value or ""):match("^%s*(.-)%s*$")] == true',
+            self.submit_source,
+        )
+
+    def test_gps_check_precedes_job_folder_and_export(self) -> None:
+        check = self.submit_source.index("showMissingGpsDialog(missingGps)")
+        self.assertLess(check, self.submit_source.index("JobState.createFolder("))
+        self.assertLess(check, self.submit_source.index("exportPreviews(exportPhotos"))
+        self.assertIn("MAX_LISTED_PHOTOS_WITHOUT_GPS = 20", self.submit_source)
+        self.assertIn("Fill Missing Location Metadata", self.submit_source)
+        self.assertIn("Nothing was exported or submitted.", self.submit_source)
+
+    def test_plugin_sends_no_context_and_reports_new_version(self) -> None:
+        self.assertNotIn("context", self.submit_source.lower())
+        self.assertIn('plugin_version = "1.2.0"', self.submit_source)
+        self.assertIn("major = 1, minor = 2, revision = 0", self.info_source)
 
     def test_submit_returns_after_queue_acknowledgement(self) -> None:
         self.assertIn("JobClient.submit", self.submit_source)

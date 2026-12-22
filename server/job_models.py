@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
@@ -24,7 +24,6 @@ class JobPhoto(BaseModel):
 
     photo_id: JobIdentifier
     original_filename: str = Field(min_length=1)
-    context: dict[str, Any] = Field(default_factory=dict)
 
 
 class CreateJobRequest(BaseModel):
@@ -32,7 +31,7 @@ class CreateJobRequest(BaseModel):
 
     client_job_id: JobIdentifier | None = None
     client: Literal["lightroom"] = "lightroom"
-    plugin_version: str = Field(default="1.1.0", min_length=1)
+    plugin_version: str = Field(default="1.2.0", min_length=1)
     catalog_path: str = ""
     photos: list[JobPhoto] = Field(min_length=1)
 

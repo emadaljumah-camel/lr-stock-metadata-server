@@ -21,7 +21,6 @@ not invitations to fall back to the environment. Restart after edits.
 |---|---|
 | `server.host` / `server.port` | localhost / 8003; built-in fallback without config is 127.0.0.1 / 8008 |
 | `server.jobs_dir` | `_jobs`; relative storage paths resolve from process working directory |
-| `server.upload_dir` | `_uploads`; used by synchronous upload endpoints |
 | `server.max_job_workers` | 1; use one Uvicorn process with this filesystem store |
 | `models.lm_studio_base_url` | `http://localhost:1234/v1` |
 | `models.hybrid_local_model` | Exact loaded image-capable model ID; template value is an example, not a compatibility guarantee |
@@ -64,9 +63,7 @@ Declared route paths in [main.py](main.py):
 | Method | Route | Purpose |
 |---|---|---|
 | GET | `/health` | `{"status":"ok"}` process availability |
-| POST | `/generate-metadata` | Synchronous multipart image + original_filename + optional context fields |
-| POST | `/generate-metadata-json` | Synchronous Base64 image, original_filename, and context object |
-| POST | `/jobs` | Create/reuse durable manifest with unique photo IDs |
+| POST | `/jobs` | Create/reuse durable manifest with unique photo IDs; each photo has only `photo_id` and `original_filename` |
 | GET | `/jobs/{job_id}/uploads` | List acknowledged photo previews |
 | POST | `/jobs/{job_id}/photos/{photo_id}/preview` | JSON `image_base64` preview |
 | POST | `/jobs/{job_id}/photos/{photo_id}/preview/binary` | JPEG bytes with `Content-Type: image/jpeg` |
@@ -74,6 +71,11 @@ Declared route paths in [main.py](main.py):
 | GET | `/jobs/{job_id}/status` | Progress and state |
 | GET | `/jobs/{job_id}/result` | Completed result, or current status if incomplete |
 | DELETE | `/jobs/{job_id}` | Delete stored job artifacts; running jobs are refused |
+
+All metadata generation goes through jobs. Model, LM Studio URL, agency style,
+and routing thresholds come from configuration only; requests cannot override
+them. Plug-in version 1.2.0 is the matching client; manifests containing
+`context` are rejected.
 
 There is no running-job cancellation route. Deletion is not rollback.
 Request/response structures are in [models.py](models.py) and
@@ -99,24 +101,14 @@ existing completion state instead of regenerating on another run request.
 
 Use one Uvicorn process; this is not a distributed queue. A filesystem job ID
 is not an authentication secret. Failed operations can leave retained inputs
-and diagnostic data. Synchronous endpoint uploads are also retained rather
-than automatically unlinked after the response.
+and diagnostic data.
 
-## Tests and manual request
+## Tests
 
 From the repository root:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer -q
+.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter -q
 ```
-
-A separate manual live-server check:
-
-```powershell
-.\.venv\Scripts\python.exe server\test_client.py C:\path\photo-with-gps-exif.jpg --url http://localhost:8003/generate-metadata
-```
-
-The utility's default port is 8008, so pass the URL explicitly. It sends the
-image to a real server and can invoke real providers and location lookups.
 
 See [architecture](../docs/ARCHITECTURE.md) and [security](../SECURITY.md).

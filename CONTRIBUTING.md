@@ -9,17 +9,15 @@ changes in an issue first. Keep patches focused and preserve unrelated changes.
 Use the repository virtual environment and run from its root:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer -q
+.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter -q
 .\.venv\Scripts\python.exe -m pip check
 git diff --check
 ```
 
 The automated suites use mocked providers and synthetic fixtures. They cover
-job storage/API/runner recovery and agency review. The separate
-[test_client.py](server/test_client.py) is a manual live-server utility, not an
-offline unit suite. Use its explicit URL option to avoid the 8008/8003 default
-port mismatch. Live requests may send GPS to external services and invoke
-configured model providers.
+job storage/API/runner recovery, the metadata request, and agency review. Manual
+live jobs may send GPS to external services and invoke configured model
+providers.
 
 For plug-in changes, use a backed-up disposable catalog and a GPS-enabled test
 photo. Verify submission acknowledgment, result recovery, actual metadata

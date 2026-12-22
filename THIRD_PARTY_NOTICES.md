@@ -9,7 +9,8 @@ Adobe software, or external location/reference data.
 [server/requirements.txt](server/requirements.txt) lists FastAPI, Uvicorn,
 python-multipart, Pillow, OpenAI's Python client, google-genai, Pydantic,
 Requests, and PyYAML. Their transitive dependencies retain their own licenses
-and notices too. Requirements are version ranges, not a complete locked
+and notices too. The application code no longer uses python-multipart or imports
+Requests directly; both are still listed. Requirements are version ranges, not a complete locked
 environment. Review license metadata and bundled notices for the actual
 versions you install or redistribute.
 

@@ -44,7 +44,7 @@ local function resolvePhotos(catalog, manifest)
     local byId, wantedByLocalId = {}, {}
     for _, entry in ipairs(manifest.photos or {}) do
         if entry.catalog_uuid and entry.catalog_uuid ~= "" then
-            local ok, photo = pcall(function() return catalog:findPhotoByUuid(entry.catalog_uuid) end)
+            local ok, photo = LrTasks.pcall(function() return catalog:findPhotoByUuid(entry.catalog_uuid) end)
             if ok and photo then byId[entry.photo_id] = photo end
         end
         if not byId[entry.photo_id] and entry.local_identifier and entry.local_identifier ~= "" then

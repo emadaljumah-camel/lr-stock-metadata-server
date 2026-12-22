@@ -1,7 +1,6 @@
 server:
   host: "localhost"
   port: 8003
-  upload_dir: "_uploads"
   jobs_dir: "_jobs"
   max_job_workers: 1
 

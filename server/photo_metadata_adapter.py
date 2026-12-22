@@ -54,14 +54,12 @@ _reverse_geocode_cache: dict[tuple[float, float], dict] = {}
 _wikipedia_geosearch_cache: dict[tuple[float, float], list[dict]] = {}
 
 
-def generate_metadata_for_image(image_path: str, original_filename: str, context: dict) -> dict:
+def generate_metadata_for_image(image_path: str, original_filename: str) -> dict:
     """Generate Lightroom-ready stock metadata using the configured hybrid model path."""
     path = Path(image_path)
-    context = context or {}
-    agency_style = str(context.get("agency_style") or setting("metadata.agency_style", "generic", "PHOTO_METADATA_AGENCY_STYLE")).strip()
+    agency_style = str(setting("metadata.agency_style", "generic", "PHOTO_METADATA_AGENCY_STYLE")).strip()
     thresholds = normalize_agency_routing_thresholds(
-        context.get("agency_routing_thresholds")
-        or setting("metadata.agency_routing_thresholds", DEFAULT_AGENCY_ROUTING_THRESHOLDS)
+        setting("metadata.agency_routing_thresholds", DEFAULT_AGENCY_ROUTING_THRESHOLDS)
     )
     date_str = _extract_date_created_from_image(path)
     gps_lat, gps_lon = _extract_gps_from_image(path)
@@ -76,12 +74,12 @@ def generate_metadata_for_image(image_path: str, original_filename: str, context
     base_folder = path.parent
 
     # Hybrid path: local/primary first, then configured cloud fallback.
-    local_model = str(context.get("hybrid_metadata_model") or DEFAULT_HYBRID_METADATA_MODEL).strip()
+    local_model = DEFAULT_HYBRID_METADATA_MODEL
     local_error_status = ""
     local_error_raw = ""
     if local_model:
         try:
-            client = create_lm_studio_client(str(context.get("lm_studio_base_url") or DEFAULT_LM_STUDIO_BASE_URL))
+            client = create_lm_studio_client(DEFAULT_LM_STUDIO_BASE_URL)
             result, status, raw = call_hybrid_local_lm_for_metadata(
                 client=client,
                 metadata_model=local_model,
@@ -93,7 +91,6 @@ def generate_metadata_for_image(image_path: str, original_filename: str, context
                 agency_style=agency_style,
                 agency_routing_thresholds=thresholds,
                 log_func=log,
-                exif_data=_context_to_exif(context),
             )
             if status.startswith("ok_") and result is not None:
                 return _to_api_response(result, date_str, status, logs)
@@ -160,17 +157,6 @@ def _build_final_description(data: "MetadataResult", date_str: str) -> str:
             return f"{base_desc}. {date_str}"
         return base_desc
     return f"{base_desc}. {ai_loc}" if ai_loc else base_desc
-
-
-def _context_to_exif(context: dict) -> dict:
-    return {
-        "DateTimeOriginal": str(context.get("capture_time") or ""),
-        "GPSLatitude": "",
-        "GPSLongitude": "",
-        "City": str(context.get("city") or ""),
-        "State": str(context.get("state") or ""),
-        "Country": str(context.get("country") or ""),
-    }
 
 
 def _extract_gps_from_image(image_path: Path) -> tuple[float | None, float | None]:
@@ -609,7 +595,7 @@ IMPORTANT APP BEHAVIOR:
 """.strip()
 
 
-def _build_hybrid_single_call_prompt(gps_str: str, date_str: str, exif_location: dict, geocoder_result: dict, wikipedia_candidates: list[dict]) -> str:
+def _build_hybrid_single_call_prompt(gps_str: str, date_str: str, geocoder_result: dict, wikipedia_candidates: list[dict]) -> str:
     context = {
         "gps_coordinates_wgs84": gps_str,
         "capture_date": date_str or "",
@@ -629,7 +615,6 @@ def _build_hybrid_single_call_prompt(gps_str: str, date_str: str, exif_location:
             "nearest_well_known_location": geocoder_result.get("nearest_well_known_location", ""),
             "error": geocoder_result.get("error", ""),
         },
-        "exif_location_supporting_only": exif_location,
         "nearby_candidates": wikipedia_candidates,
     }
     return f"""
@@ -685,7 +670,7 @@ def read_hybrid_metadata_temperature() -> float:
     return value
 
 
-def call_hybrid_local_lm_for_metadata(client, metadata_model: str, image_path: Path, base_folder: Path, gps_lat: float, gps_lon: float, date_str: str, agency_style: str, agency_routing_thresholds=None, log_func=None, exif_data=None):
+def call_hybrid_local_lm_for_metadata(client, metadata_model: str, image_path: Path, base_folder: Path, gps_lat: float, gps_lon: float, date_str: str, agency_style: str, agency_routing_thresholds=None, log_func=None):
     metadata_model = (metadata_model or "").strip()
     if not metadata_model:
         return None, "hybrid_local_metadata_model_missing", "Hybrid Local LM metadata model id is empty."
@@ -695,11 +680,10 @@ def call_hybrid_local_lm_for_metadata(client, metadata_model: str, image_path: P
     resized_path = create_resized_jpeg(image_path, base_folder)
     b64 = encode_image_to_base64(resized_path)
     gps_str = format_gps_for_prompt(gps_lat, gps_lon)
-    exif_location = _exif_location_context(exif_data)
     geocoder_result = _reverse_geocode_gps(gps_lat, gps_lon, log_func=log_func)
     wikipedia_candidates = _fetch_wikipedia_nearby_candidates(gps_lat, gps_lon, log_func=log_func)
     system_text = build_hybrid_local_llm_system_prompt(agency_style, agency_routing_thresholds)
-    user_text = _build_hybrid_single_call_prompt(gps_str, date_str, exif_location, geocoder_result, wikipedia_candidates)
+    user_text = _build_hybrid_single_call_prompt(gps_str, date_str, geocoder_result, wikipedia_candidates)
 
     try:
         response = client.chat.completions.create(
@@ -812,15 +796,6 @@ No markdown, no backticks, no explanation, and include every required key.
 Previous response:
 {previous_response}
 """.strip()
-
-
-def _exif_location_context(exif_data: dict | None) -> dict:
-    exif_data = exif_data or {}
-    return {
-        "city": str(exif_data.get("City", "")).strip(),
-        "state": str(exif_data.get("State", "")).strip(),
-        "country": str(exif_data.get("Country", "")).strip(),
-    }
 
 
 def _env_int(name: str, default: int) -> int:

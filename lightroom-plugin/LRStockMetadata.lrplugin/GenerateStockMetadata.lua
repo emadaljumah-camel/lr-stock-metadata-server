@@ -13,21 +13,38 @@ local JobState = require "JobState"
 local prefs = LrPrefs.prefsForPlugin()
 local DEFAULT_SERVER_URL = pluginConfig.serverUrl or "http://127.0.0.1:8008"
 
+local MAX_LISTED_PHOTOS_WITHOUT_GPS = 20
+
+local AGENCY_TAGS = {
+    ["agency:getty_editorial"] = true,
+    ["agency:getty_commercial"] = true,
+    ["agency:adobe_shutterstock"] = true,
+    ["agency:shutterstock_editorial"] = true,
+}
+
+-- Lightroom's metadata calls can yield, so they need LrTasks.pcall, not pcall.
+local function readRaw(photo, key)
+    return LrTasks.pcall(function() return photo:getRawMetadata(key) end)
+end
+
+local function readFormatted(photo, key)
+    return LrTasks.pcall(function() return photo:getFormattedMetadata(key) end)
+end
+
 local function getMeta(photo, key)
-    local ok, value = pcall(function() return photo:getRawMetadata(key) end)
+    local ok, value = readRaw(photo, key)
     if ok and value ~= nil then return tostring(value) end
     return ""
 end
 
 local function getFormattedMeta(photo, key)
-    local ok, value = pcall(function() return photo:getFormattedMetadata(key) end)
+    local ok, value = readFormatted(photo, key)
     if ok and value ~= nil then return tostring(value) end
     return ""
 end
 
 local function photoFilename(photo, index)
-    local filename = getMeta(photo, "fileName")
-    if filename == "" then filename = getFormattedMeta(photo, "fileName") end
+    local filename = getFormattedMeta(photo, "fileName")
     if filename == "" then
         local originalPath = getMeta(photo, "path")
         if originalPath ~= "" then filename = LrPathUtils.leafName(originalPath) or "" end
@@ -38,8 +55,51 @@ local function photoFilename(photo, index)
     return filename
 end
 
-local function hasExistingMetadata(photo)
-    return getMeta(photo, "title") ~= "" or getMeta(photo, "caption") ~= "" or #(photo:getRawMetadata("keywords") or {}) > 0
+local function isBlank(value)
+    return value == nil or tostring(value):match("^%s*$") ~= nil
+end
+
+local function isAgencyTag(value)
+    return AGENCY_TAGS[tostring(value or ""):match("^%s*(.-)%s*$")] == true
+end
+
+-- Returns true or false, or nil when Lightroom returns an error for a read.
+local function hasCompleteMetadata(photo)
+    local titleOk, title = readFormatted(photo, "title")
+    local captionOk, caption = readFormatted(photo, "caption")
+    local keywordsOk, keywords = readRaw(photo, "keywords")
+    local instructionsOk, instructions = readFormatted(photo, "instructions")
+    if not (titleOk and captionOk and keywordsOk and instructionsOk) then return nil end
+    return not isBlank(title)
+        and not isBlank(caption)
+        and #(keywords or {}) > 0
+        and isAgencyTag(instructions)
+end
+
+local function hasGps(photo)
+    local ok, gps = readRaw(photo, "gps")
+    return ok
+        and type(gps) == "table"
+        and type(gps.latitude) == "number"
+        and type(gps.longitude) == "number"
+end
+
+local function showMissingGpsDialog(missing)
+    local lines = {}
+    for index = 1, math.min(#missing, MAX_LISTED_PHOTOS_WITHOUT_GPS) do
+        lines[#lines + 1] = missing[index]
+    end
+    if #missing > MAX_LISTED_PHOTOS_WITHOUT_GPS then
+        lines[#lines + 1] = "and " .. tostring(#missing - MAX_LISTED_PHOTOS_WITHOUT_GPS) .. " more"
+    end
+    LrDialogs.message(
+        "Photos without GPS",
+        "These photos have no readable GPS location:\n\n"
+            .. table.concat(lines, "\n")
+            .. "\n\nRun Fill Missing Location Metadata or remove these photos from the selection, "
+            .. "then submit again. Nothing was exported or submitted.",
+        "warning"
+    )
 end
 
 local function exportKey(photo, fallback)
@@ -90,19 +150,6 @@ local function exportPreviews(photos, folder, progress)
     return previews
 end
 
-local function buildContext(photo)
-    return {
-        capture_time = getMeta(photo, "dateTimeOriginal"),
-        camera_model = getMeta(photo, "cameraModel"),
-        lens = getMeta(photo, "lens"),
-        iso = getMeta(photo, "isoSpeedRating"),
-        country = getMeta(photo, "country"),
-        city = getMeta(photo, "city"),
-        state = getMeta(photo, "stateProvince"),
-        sublocation = getMeta(photo, "location"),
-    }
-end
-
 LrTasks.startAsyncTask(function()
     math.randomseed(os.time())
     local catalog = LrApplication.activeCatalog()
@@ -132,40 +179,44 @@ LrTasks.startAsyncTask(function()
         return
     end
 
-    local overwrite = LrDialogs.confirm(
+    local choice = LrDialogs.confirm(
         "Overwrite existing metadata?",
-        "Overwrite existing title, caption, and keywords when present?",
+        "Overwrite submits every selected photo.\n\n"
+            .. "Skip Existing leaves out photos that already have a title, caption, keywords "
+            .. "and agency routing. A photo missing any of these is submitted.\n\n"
+            .. "For submitted photos, title, caption and agency routing are replaced "
+            .. "and new keywords are added.",
         "Overwrite",
+        "Cancel",
         "Skip Existing"
-    ) == "ok"
+    )
+    if choice ~= "ok" and choice ~= "other" then return end
+    local overwrite = choice == "ok"
 
-    local clientJobId = os.date("%Y%m%d-%H%M%S") .. "-"
-        .. tostring(math.random(100000, 999999))
-    local jobFolder = JobState.createFolder(settings.jobRoot, clientJobId)
-    local previewDir = LrPathUtils.child(jobFolder, "previews")
     local progress = LrProgressScope { title = "Generating stock metadata" }
     progress:setCancelable(true)
-    local manifest = {
-        schema_version = 1,
-        client_job_id = clientJobId,
-        plugin_version = "1.1.0",
-        catalog_path = tostring(catalog:getPath() or ""),
-        endpoint_url = settings.serverUrl,
-        overwrite = overwrite,
-        photos = {},
-        server_photos = {},
-    }
     local skipped = 0
     local queued = {}
+    local missingGps = {}
     for index, photo in ipairs(photos) do
         if progress:isCanceled() then break end
         progress:setPortionComplete(index - 1, #photos)
-        if (not overwrite) and hasExistingMetadata(photo) then
+        local complete = false
+        if not overwrite then
+            complete = hasCompleteMetadata(photo)
+            if complete == nil then
+                progress:done()
+                LrDialogs.message("Generate Stock Metadata", "Could not read existing metadata.", "critical")
+                return
+            end
+        end
+        if complete then
             skipped = skipped + 1
         else
             local filename = photoFilename(photo, index)
             local uuid = getMeta(photo, "uuid")
-            local photoId = uuid ~= "" and uuid or ("photo-" .. tostring(photo.localIdentifier or index))
+            local photoId = "photo-" .. tostring(photo.localIdentifier or index)
+            if not hasGps(photo) then missingGps[#missingGps + 1] = filename end
             queued[#queued + 1] = {
                 photo = photo,
                 photo_id = photoId,
@@ -173,7 +224,6 @@ LrTasks.startAsyncTask(function()
                 local_identifier = tostring(photo.localIdentifier or ""),
                 original_path = getMeta(photo, "path"),
                 filename = filename,
-                context = buildContext(photo),
             }
         end
     end
@@ -181,9 +231,29 @@ LrTasks.startAsyncTask(function()
     if progress:isCanceled() then progress:done(); return end
     if #queued == 0 then
         progress:done()
-        LrDialogs.message("Generate Stock Metadata", "No photos were queued; all selected photos already contain metadata.", "info")
+        LrDialogs.message("Generate Stock Metadata", "No photos were queued; all selected photos already have complete metadata.", "info")
         return
     end
+    if #missingGps > 0 then
+        progress:done()
+        showMissingGpsDialog(missingGps)
+        return
+    end
+
+    local clientJobId = os.date("%Y%m%d-%H%M%S") .. "-"
+        .. tostring(math.random(100000, 999999))
+    local jobFolder = JobState.createFolder(settings.jobRoot, clientJobId)
+    local previewDir = LrPathUtils.child(jobFolder, "previews")
+    local manifest = {
+        schema_version = 1,
+        client_job_id = clientJobId,
+        plugin_version = "1.2.0",
+        catalog_path = tostring(catalog:getPath() or ""),
+        endpoint_url = settings.serverUrl,
+        overwrite = overwrite,
+        photos = {},
+        server_photos = {},
+    }
     progress:setCaption("Exporting " .. tostring(#queued) .. " previews")
     local exportPhotos = {}
     for index, item in ipairs(queued) do exportPhotos[index] = item.photo end
@@ -202,13 +272,10 @@ LrTasks.startAsyncTask(function()
         end
         item.photo = nil
         item.preview_path = previewPath
-        local context = item.context
-        item.context = nil
         manifest.photos[#manifest.photos + 1] = item
         manifest.server_photos[#manifest.server_photos + 1] = {
             photo_id = item.photo_id,
             original_filename = item.filename,
-            context = context,
         }
     end
     local saved, saveError = JobState.writeJson(LrPathUtils.child(jobFolder, "job.json"), manifest)
@@ -249,7 +316,7 @@ LrTasks.startAsyncTask(function()
         "Stock metadata job submitted",
         "Job " .. activeState.job_id .. " is processing on the server.\n\n"
             .. "It is safe to disconnect. Reconnect later and use "
-            .. "'Check Job Status / Apply Results'.\nSkipped existing: " .. tostring(skipped),
+            .. "'Check Job Status / Apply Results'.\nSkipped (already complete): " .. tostring(skipped),
         "info"
     )
 end)

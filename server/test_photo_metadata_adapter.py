@@ -77,7 +77,6 @@ class HybridLocalMetadataRequestTests(unittest.TestCase):
                     gps_lon=2.5,
                     date_str="2026-01-01",
                     agency_style="generic",
-                    exif_data={},
                 )
 
     def test_local_request_uses_configured_temperature_and_parses_valid_metadata(self) -> None:

@@ -51,6 +51,5 @@ def int_setting(path: str, default: int, *env_names: str) -> int:
 
 HOST = str(setting("server.host", "127.0.0.1", "LR_METADATA_HOST"))
 PORT = int_setting("server.port", 8008, "LR_METADATA_PORT")
-UPLOAD_DIR = Path(str(setting("server.upload_dir", "_uploads", "LR_METADATA_UPLOAD_DIR"))).resolve()
 JOBS_DIR = Path(str(setting("server.jobs_dir", "_jobs", "LR_METADATA_JOBS_DIR"))).resolve()
 MAX_JOB_WORKERS = max(1, int_setting("server.max_job_workers", 1, "LR_METADATA_MAX_JOB_WORKERS"))

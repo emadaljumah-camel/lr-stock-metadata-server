@@ -24,10 +24,10 @@ flowchart LR
 
 | Component | Implementation |
 |---|---|
-| Submission | [GenerateStockMetadata.lua](../lightroom-plugin/LRStockMetadata.lrplugin/GenerateStockMetadata.lua): overwrite choice, photo selection, preview export, manifest, and queueing |
+| Submission | [GenerateStockMetadata.lua](../lightroom-plugin/LRStockMetadata.lrplugin/GenerateStockMetadata.lua): overwrite choice, photo selection, GPS check, preview export, manifest, and queueing |
 | Transport/state | [JobClient.lua](../lightroom-plugin/LRStockMetadata.lrplugin/JobClient.lua) and [JobState.lua](../lightroom-plugin/LRStockMetadata.lrplugin/JobState.lua): upload acknowledgment and local recovery files |
 | Review/application | [CheckJobStatus.lua](../lightroom-plugin/LRStockMetadata.lrplugin/CheckJobStatus.lua): status/recovery, cached results, catalog checks, and metadata writes |
-| API | [main.py](../server/main.py): health, synchronous generation, durable jobs, uploads, status/results, and deletion |
+| API | [main.py](../server/main.py): health, durable jobs, uploads, status/results, and deletion |
 | Persistence/execution | [job_store.py](../server/job_store.py) and [job_runner.py](../server/job_runner.py) |
 | Metadata generation | [photo_metadata_adapter.py](../server/photo_metadata_adapter.py): preview EXIF, location lookup, local inference/cloud fallback, normalized metadata |
 | Agency review | [agency_reviewer.py](../server/agency_reviewer.py): sequence windows, quality/merit, diversity, review/recovery checkpoints |
@@ -55,7 +55,8 @@ results directly. The overwrite/skip decision is taken during submission.
 
 ```mermaid
 flowchart TD
-    S[Select photos and overwrite policy] --> E[Export JPEG previews with EXIF]
+    S[Select photos and overwrite policy] --> K[Check GPS on every photo to submit]
+    K --> E[Export JPEG previews with EXIF]
     E --> F[Save local manifest and active job]
     F --> U[Create job and upload missing previews]
     U --> Q[Queue background processing]
@@ -79,8 +80,9 @@ after it has acknowledged the queued submission; the server/model still run.
 
 The plug-in exports JPEGs into a 1200-by-1200 bounding box at quality 0.80,
 requests all embedded metadata, and explicitly keeps location metadata.
-Generation extracts GPS from preview EXIF and raises an error if it is missing.
-Context coordinates do not replace that requirement in the current code path.
+The plug-in checks catalog GPS before export. Generation also extracts GPS from
+preview EXIF and raises an error if it is missing. A job carries no other photo
+context: only photo IDs, filenames, and previews.
 Capture date is extracted for description context, so accurate EXIF matters.
 
 Nominatim reverse lookup and Wikipedia geosearch provide location candidates.
@@ -94,12 +96,11 @@ not a fully offline pipeline by default.
 |---|---|
 | Lightroom Documents/LR Stock Metadata Jobs by default | Local manifest, previews, active pointer, downloaded completed result, and applied marker |
 | Server `_jobs/` by default | Manifest, upload hashes, JPEGs, status, photo checkpoints, agency-review state, model-failure diagnostics, final result |
-| Server `_uploads/` | Synchronous endpoint uploads; not automatically unlinked after the response |
 | Resized inference artifacts | The adapter can create `_resized_for_ai/` intermediates alongside processing data |
 
 Server relative paths resolve from the process working directory; launch from
 the repository root to get the documented default locations. Manifests can
-include catalog paths, filenames, context, and IDs. There is no automatic
+include catalog paths, filenames, and IDs. There is no automatic
 retention policy or application-level encryption.
 
 Individual server file writes use temporary files and atomic replacement.

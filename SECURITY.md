@@ -17,9 +17,10 @@ control, authentication, and encrypted transport.
 
 - Previews preserve embedded metadata by design, including GPS required by the
   current generation path. They can also include capture dates and other EXIF.
-- Original filenames, catalog paths, photo identifiers, camera/location context,
-  generated metadata, and model diagnostics can be persisted in jobs or local
-  recovery files. Review them before sharing.
+- Original filenames and file paths, catalog paths, photo identifiers, generated
+  metadata, and model diagnostics can be persisted in jobs or local recovery
+  files. Jobs created before version 1.2.0 can also hold camera/location fields.
+  Review them before sharing.
 - Local inference is local only when the configured endpoint is local. Remote
   endpoints receive image/context input. Enabled cloud fallback can send
   previews and associated processing context to Gemini or OpenAI and incur
@@ -29,13 +30,14 @@ control, authentication, and encrypted transport.
   switch. Empty configuration values can fall through to built-in service URLs;
   do not assume blanking a URL disables network access.
 - Durable previews, results, review checkpoints, raw model-failure diagnostics,
-  synchronous uploads, and resized inference images can remain on disk. No
+  and resized inference images can remain on disk. No
   automatic retention period is implemented. Cancelling client progress does
   not erase them or stop an already-queued server job.
 - There is no application-level storage encryption. Protect catalogs, job data,
   private configuration, and backups using OS permissions and encryption.
 
-The server defaults to `_jobs/` and `_uploads/` under the working directory.
+The server defaults to `_jobs/` under the working directory. Earlier versions
+may have left files in `_uploads/`; nothing removes them automatically.
 The plug-in defaults to Documents/LR Stock Metadata Jobs. Configured locations
 can differ. Retain recovery files until work is resolved; deletion is not a
 catalog rollback. Stop the server before manual maintenance or backups of job
