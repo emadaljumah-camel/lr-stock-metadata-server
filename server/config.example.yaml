@@ -3,6 +3,11 @@ server:
   port: 8003
   jobs_dir: "_jobs"
   max_job_workers: 1
+  # Completed jobs are permanently deleted this many days after they finish,
+  # including their previews and results. Results not applied in Lightroom by
+  # then are lost. A whole number; 7 when absent or empty; 0 keeps every job.
+  # Any other value is logged as an error and nothing is deleted.
+  job_retention_days: 7
 
 models:
   lm_studio_base_url: "http://localhost:1234/v1"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 
@@ -34,9 +35,16 @@ def _reason(exc: Exception) -> str:
 
 
 class JobRunner:
-    def __init__(self, store: JobStore, max_workers: int, logger: logging.Logger) -> None:
+    def __init__(
+        self,
+        store: JobStore,
+        max_workers: int,
+        logger: logging.Logger,
+        on_completed: Callable[[], object] | None = None,
+    ) -> None:
         self.store = store
         self.logger = logger
+        self.on_completed = on_completed
         self.executor = ThreadPoolExecutor(
             max_workers=max(1, max_workers), thread_name_prefix="metadata-job"
         )
@@ -234,6 +242,16 @@ class JobRunner:
             resumable=False,
         )
         self.logger.info("job_completed job_id=%s photos=%s", job_id, total)
+        if self.on_completed is not None:
+            # An error here must not turn the completed job into a failed one.
+            try:
+                self.on_completed()
+            except Exception as exc:
+                self.logger.error(
+                    "job_completed_hook_failed job_id=%s error=%s",
+                    job_id,
+                    type(exc).__name__,
+                )
 
     def _fail(
         self, job_id: str, stage: str, processed: int, total: int, errors: list[str]

@@ -22,6 +22,7 @@ not invitations to fall back to the environment. Restart after edits.
 | `server.host` / `server.port` | localhost / 8003; built-in fallback without config is 127.0.0.1 / 8008 |
 | `server.jobs_dir` | `_jobs`; relative storage paths resolve from process working directory |
 | `server.max_job_workers` | 1; use one Uvicorn process with this filesystem store |
+| `server.job_retention_days` | 7; days a completed job is kept before [permanent deletion](#removal-of-old-jobs); 0 keeps every job |
 | `models.lm_studio_base_url` | `http://localhost:1234/v1` |
 | `models.hybrid_local_model` | Exact loaded image-capable model ID; template value is an example, not a compatibility guarantee |
 | `models.request_timeout_seconds` | 180; wait for one per-photo reply |
@@ -88,7 +89,7 @@ Declared route paths in [main.py](main.py):
 
 All metadata generation goes through jobs. Model, LM Studio URL, agency style,
 and routing thresholds come from configuration only; requests cannot override
-them. Plug-in version 1.3.0 is the matching client; manifests containing
+them. Plug-in version 1.4.0 is the matching client; manifests containing
 `context` are rejected.
 
 There is no running-job cancellation route. Deletion is not rollback.
@@ -146,12 +147,29 @@ Use one Uvicorn process; this is not a distributed queue. A filesystem job ID
 is not an authentication secret. Failed operations can leave retained inputs
 and diagnostic data.
 
+### Removal of old jobs
+
+At startup, after interrupted jobs are marked, and after each job completes, the
+server **permanently deletes** jobs whose status is `completed` and whose
+`updated_at` is more than `server.job_retention_days` old. This removes the
+previews and results, so results not applied within the period can be lost.
+Cleanup runs in the background and takes the store lock for one job at a time.
+
+Never deleted automatically: unfinished, failed, interrupted, running or
+unreadable jobs, loose files, links, and folders whose names aren't job IDs.
+
+The setting is a whole number and is read from YAML only: 7 when absent or
+empty, 0 to turn deletion off. Any other value, including a quoted number, logs
+an error and deletes nothing. Logs hold counts, job IDs and error types. A
+failed deletion doesn't stop the others; it can leave a partly deleted folder,
+which may need removing by hand.
+
 ## Tests
 
 From the repository root:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter server.test_job_reliability -q
+.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter server.test_job_reliability server.test_location_lookup server.test_job_retention -q
 ```
 
 See [architecture](../docs/ARCHITECTURE.md) and [security](../SECURITY.md).

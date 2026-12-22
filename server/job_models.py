@@ -31,7 +31,7 @@ class CreateJobRequest(BaseModel):
 
     client_job_id: JobIdentifier | None = None
     client: Literal["lightroom"] = "lightroom"
-    plugin_version: str = Field(default="1.3.0", min_length=1)
+    plugin_version: str = Field(default="1.4.0", min_length=1)
     catalog_path: str = ""
     photos: list[JobPhoto] = Field(min_length=1)
 

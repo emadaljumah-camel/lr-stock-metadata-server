@@ -92,7 +92,14 @@ automatically restore old metadata. Deleting jobs does not undo catalog
 changes. Use appropriate Lightroom Undo tools or a catalog backup and verify
 metadata restoration; Develop History alone may not recover catalog fields.
 
-Keep job folders until the job is resolved. Back them up before updates and
+After submitting or applying a job, the plug-in **permanently deletes** local
+job folders created more than 7 days ago, except the active job's. The server
+separately deletes completed jobs, by default 7 days after completion, so
+results not applied in time can be lost. See
+[old job removal](../../README.md#old-job-removal), including how to clear an
+active job that the server no longer has.
+
+Copy anything you want to keep out of the job folder. Back it up before updates and
 avoid mixing plug-in/server versions during active work. See
 [update instructions](../../README.md#updating-an-installation) and
 [architecture and safeguards](../../docs/ARCHITECTURE.md).

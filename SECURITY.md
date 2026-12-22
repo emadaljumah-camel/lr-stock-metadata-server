@@ -30,9 +30,13 @@ control, authentication, and encrypted transport.
   switch. Empty configuration values can fall through to built-in service URLs;
   do not assume blanking a URL disables network access.
 - Durable previews, results, review checkpoints, raw model-failure diagnostics,
-  and resized inference images can remain on disk. No
-  automatic retention period is implemented. Cancelling client progress does
-  not erase them or stop an already-queued server job.
+  and resized inference images can remain on disk. Completed server jobs are
+  deleted 7 days after completion (`server.job_retention_days`; 0 keeps them),
+  and the plug-in deletes non-active local job folders older than 7 days.
+  Unfinished, failed, interrupted and unreadable server jobs are kept. Deletion
+  is permanent but is not secure erasure, and results not applied within the
+  period can be lost. Cancelling client progress does not erase anything or stop
+  an already-queued server job.
 - There is no application-level storage encryption. Protect catalogs, job data,
   private configuration, and backups using OS permissions and encryption.
 

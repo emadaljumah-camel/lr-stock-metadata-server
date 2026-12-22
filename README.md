@@ -26,7 +26,7 @@ download and apply the finished metadata.
 
 | Component | Requirement and evidence |
 |---|---|
-| Lightroom | Lightroom Classic, separately installed and licensed. The plug-in declares SDK/minimum 6.0 and version 1.3.0. No tested Lightroom release matrix is established. |
+| Lightroom | Lightroom Classic, separately installed and licensed. The plug-in declares SDK/minimum 6.0 and version 1.4.0. No tested Lightroom release matrix is established. |
 | Python | Source uses Python 3.10+ syntax. The existing Windows Python 3.14.4 environment passed 43 mocked/unit tests during this documentation review; other versions were not tested in this review. |
 | Model server | LM Studio or a compatible OpenAI-style endpoint with an image-capable model loaded. Model IDs are configurable, not a tested compatibility list. |
 | Photos | Every submitted photo needs GPS in the catalog, and Lightroom must export JPEG previews with readable GPS EXIF. The server rejects previews without GPS. |
@@ -269,6 +269,7 @@ Only one active client job is tracked at a time. Use
 | Failed/interrupted job no longer wanted | More Options offers confirmed deletion of server artifacts and local previews |
 | Result downloaded but application failed | Cached results remain for retry; inspect possibly changed photos first |
 | Job marked applied | Ordinary rechecking does not apply it again |
+| Completed job older than the retention period, results never downloaded | The server has deleted them; see [old job removal](#old-job-removal) |
 
 Application uses **batches of 25 photos**, not a single all-or-nothing batch.
 Earlier writes can remain if a later batch fails. A local applied flag is saved
@@ -282,7 +283,32 @@ Use Lightroom's available Undo/History or catalog backup as appropriate, and
 verify restoration. Photo-edit History alone should not be assumed to recover
 all catalog metadata.
 
+## Old job removal
+
+Old jobs are removed automatically. **Deletion is permanent**: nothing goes to
+the Recycle Bin. Photos and metadata already applied in the Lightroom catalog
+aren't affected.
+
+- **Server:** completed jobs are deleted with their previews and results 7 days
+  after completion, checked at startup and after each completed job. Change the
+  period with `server.job_retention_days`; 0 turns server deletion off.
+  Unfinished, failed, interrupted, running and unreadable jobs, and loose files,
+  are never deleted automatically.
+- **Plug-in:** after submitting or applying a job, each Lightroom computer
+  deletes its local job folders created more than 7 days ago, except the active
+  job's. This period is fixed and has no setting.
+
+**Results not applied within the period can be lost**; submit those photos
+again. If **Check Job Status** had not downloaded the results before the server
+deleted them, it reports `HTTP error 404` and the job stays active, which blocks
+new submissions. Choose **Clear Job**, then submit those photos again.
+
 ## Updating an installation
+
+Version 1.4.0 starts deleting old jobs, including ones that already exist: on
+the server when it first starts, and in the plug-in at the first submit or
+apply. Before updating, apply or copy anything older than 7 days that you want
+to keep, and set `server.job_retention_days: 0` first to keep server jobs.
 
 1. Finish the active job or delete it before updating. Stop the server and
    close/reload Lightroom as appropriate. Update the server and plug-in
@@ -321,19 +347,21 @@ Keep backups and avoid mixing server/plug-in versions during an active job.
 | Metadata unchanged after submission | Run Check Job Status / Apply Results |
 | Stuck active job | Recover/check it; failed/interrupted jobs offer resume or confirmed deletion |
 | Apply error | Inspect partial writes; cached results can be retried without regeneration |
+| Check Job Status reports `HTTP error 404` | The server no longer has the job; see [old job removal](#old-job-removal) |
 | Cloud fallback fails | Check enabled flag, provider/model, and blank-YAML/environment key handling |
 
 ## Privacy, development, and license
 
 Previews can contain GPS and other embedded metadata. Server jobs, raw model
 diagnostics, uploaded images, and local recovery artifacts can be retained.
-There is no automatic retention period or application-level encryption.
+Only the jobs described under [old job removal](#old-job-removal) are deleted
+automatically, and there is no application-level encryption.
 See [SECURITY.md](SECURITY.md) before sharing data or enabling network access.
 
 Run the automated suites from the repository root:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter server.test_job_reliability -q
+.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter server.test_job_reliability server.test_location_lookup server.test_job_retention -q
 ```
 
 These use mocks and synthetic fixtures.

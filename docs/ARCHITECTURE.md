@@ -102,14 +102,22 @@ not a fully offline pipeline by default.
 
 | Storage | Contents and lifetime |
 |---|---|
-| Lightroom Documents/LR Stock Metadata Jobs by default | Local manifest, previews, active pointer, downloaded completed result, and applied marker |
-| Server `_jobs/` by default | Manifest, upload hashes, JPEGs, status, photo checkpoints, agency-review state, model-failure diagnostics, final result |
+| Lightroom Documents/LR Stock Metadata Jobs by default | Local manifest, previews, active pointer, downloaded completed result, and applied marker. Non-active job folders are deleted 7 days after creation |
+| Server `_jobs/` by default | Manifest, upload hashes, JPEGs, status, photo checkpoints, agency-review state, model-failure diagnostics, final result. Completed jobs are deleted 7 days after completion by default |
 | Resized inference artifacts | The adapter can create `_resized_for_ai/` intermediates alongside processing data |
 
 Server relative paths resolve from the process working directory; launch from
 the repository root to get the documented default locations. Manifests can
-include catalog paths, filenames, and IDs. There is no automatic
-retention policy or application-level encryption.
+include catalog paths, filenames, and IDs. There is no application-level
+encryption.
+
+Deletion of old jobs is **permanent**, so results not applied within the period
+can be lost. The server doesn't know whether a job was applied. It never deletes
+unfinished, failed, interrupted, running or unreadable jobs. The plug-in deletes
+its folders after submitting or applying, and only when it can read the
+active-job file. See
+[server rules](../server/README.md#removal-of-old-jobs) and
+[recovery](../README.md#old-job-removal).
 
 Individual server file writes use temporary files and atomic replacement.
 This does not turn a collection of files or catalog batches into a single

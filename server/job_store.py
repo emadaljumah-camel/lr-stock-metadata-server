@@ -5,7 +5,10 @@ import binascii
 import hashlib
 import json
 import os
+import re
 import shutil
+import stat
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
@@ -16,6 +19,7 @@ from .job_models import CreateJobRequest, JobPhotoResult, JobProgress, JobResult
 
 
 _STORE_LOCK = Lock()
+_JOB_FOLDER_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 
 class JobConflictError(Exception):
@@ -250,14 +254,71 @@ class JobStore:
 
     def delete_job(self, job_id: str) -> dict[str, Any]:
         with _STORE_LOCK:
-            directory = self.job_dir(job_id)
-            if not (directory / "job.json").is_file():
-                raise KeyError(job_id)
+            return self._delete_locked(job_id)
+
+    def _delete_locked(self, job_id: str) -> dict[str, Any]:
+        directory = self.job_dir(job_id)
+        if not (directory / "job.json").is_file():
+            raise KeyError(job_id)
+        status = self.get_status(job_id)
+        if status.get("status") == "running":
+            raise JobConflictError("A running job cannot be deleted")
+        shutil.rmtree(directory)
+        return {"job_id": job_id, "deleted": True}
+
+    def delete_expired_jobs(
+        self, retention_days: int, now: datetime | None = None
+    ) -> tuple[list[str], dict[str, str]]:
+        """Delete completed jobs last updated more than ``retention_days`` ago.
+
+        Returns the deleted job IDs, and the error type for each failed one.
+        The store lock is taken for one job at a time.
+        """
+        deleted: list[str] = []
+        failed: dict[str, str] = {}
+        if retention_days <= 0:
+            return deleted, failed
+        now = now or datetime.now(timezone.utc)
+        for directory in list(self.root.iterdir()):
+            job_id = directory.name
+            try:
+                if not self._is_job_folder(directory):
+                    continue
+                # Checked under the lock, so that no writer replaces status.json
+                # while it is open here and the job can't change before deletion.
+                with _STORE_LOCK:
+                    if not self._is_expired(job_id, retention_days, now):
+                        continue
+                    self._delete_locked(job_id)
+                deleted.append(job_id)
+                time.sleep(0.01)  # Lets waiting requests take the lock.
+            except Exception as exc:
+                failed[job_id] = type(exc).__name__
+        return deleted, failed
+
+    @staticmethod
+    def _is_job_folder(path: Path) -> bool:
+        """A real folder named like a job ID; links and junctions don't count."""
+        if not _JOB_FOLDER_NAME.fullmatch(path.name):
+            return False
+        info = path.lstat()
+        reparse_point = getattr(info, "st_file_attributes", 0) & getattr(
+            stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
+        )
+        return stat.S_ISDIR(info.st_mode) and not reparse_point
+
+    def _is_expired(self, job_id: str, retention_days: int, now: datetime) -> bool:
+        """False for anything that isn't readably completed and old enough."""
+        try:
+            request = self._read_json(self.job_dir(job_id) / "job.json")
             status = self.get_status(job_id)
-            if status.get("status") == "running":
-                raise JobConflictError("A running job cannot be deleted")
-            shutil.rmtree(directory)
-            return {"job_id": job_id, "deleted": True}
+            if not isinstance(request, dict) or status.get("status") != "completed":
+                return False
+            age = now - datetime.fromisoformat(status["updated_at"])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            return False
+        # Compared in seconds: a very large setting would overflow a timedelta.
+        return age.total_seconds() > retention_days * 86400
 
     @staticmethod
     def _safe_job_id(value: str) -> str:
