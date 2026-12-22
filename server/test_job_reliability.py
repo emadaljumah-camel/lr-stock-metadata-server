@@ -153,8 +153,7 @@ class ReliabilityTestCase(unittest.TestCase):
             patch.object(adapter, "DEFAULT_HYBRID_METADATA_MODEL", "configured-model"),
             patch.object(adapter, "DEFAULT_LM_STUDIO_BASE_URL", "http://lm.test/v1"),
             patch.object(adapter, "ALLOW_CLOUD_FALLBACK", False),
-            patch.object(adapter, "_reverse_geocode_gps", return_value={}),
-            patch.object(adapter, "_fetch_wikipedia_nearby_candidates", return_value=[]),
+            *self.lookup_patchers(),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -164,6 +163,13 @@ class ReliabilityTestCase(unittest.TestCase):
         self.store = JobStore(Path(self.temporary.name))
         self.runner = JobRunner(self.store, 1, logger)
         self.addCleanup(self.runner.executor.shutdown, wait=True)
+
+    def lookup_patchers(self) -> list:
+        """Location lookups are stubbed here; test_location_lookup runs them."""
+        return [
+            patch.object(adapter, "_reverse_geocode_gps", return_value={}),
+            patch.object(adapter, "_fetch_wikipedia_nearby_candidates", return_value=[]),
+        ]
 
     def make_job(self, count: int, previews: dict[int, bytes] | None = None) -> str:
         job_id, _ = self.store.create_job(
@@ -260,7 +266,8 @@ class PhotoFailureTests(ReliabilityTestCase):
         self.assertEqual(self.server.count(PHOTO), 3)
         self.assertEqual(
             status["errors"][0],
-            "Stopped after 3 consecutive timeouts. Photos not attempted: 2",
+            "Stopped after 3 consecutive photos failed by model timeout or "
+            "location lookup. Photos not attempted: 2",
         )
         self.assertEqual(
             [line.split(":")[0] for line in status["errors"][1:]],

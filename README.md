@@ -263,7 +263,8 @@ Only one active client job is tracked at a time. Use
 | Upload response lost | Recover the saved job; acknowledged previews need not be uploaded again |
 | Server running | Check later; there is no running-job cancel endpoint |
 | Some photos failed | The others are saved; the dialog lists up to 20 `filename: reason` lines. Resume Job retries only the unfinished photos |
-| Model stalled | The job stops after 3 consecutive timeouts and says how many photos were not attempted |
+| Location lookup failed | The photo is listed as failed and gets no metadata; Resume Job looks it up again |
+| Model stalled or lookup service down | The job stops after 3 consecutive photos fail by model timeout or location lookup, and says how many photos were not attempted |
 | Failed/interrupted server job | Choose Resume Job; completed photo/review checkpoints can be reused |
 | Failed/interrupted job no longer wanted | More Options offers confirmed deletion of server artifacts and local previews |
 | Result downloaded but application failed | Cached results remain for retry; inspect possibly changed photos first |
@@ -315,6 +316,7 @@ Keep backups and avoid mixing server/plug-in versions during an active job.
 | Server reports missing GPS | Verify the exported preview contains GPS EXIF |
 | Could not read existing metadata | Lightroom returned a read error; nothing was submitted |
 | Health works but generation fails | Check model ID, image support, GPS, location lookups, and server errors |
+| `Location lookup failed` | Check the server computer's internet connection and the service named, then choose Resume Job. Agency review runs only once every photo has succeeded |
 | Existing photos skipped | Skip Existing skips only photos with title, caption, keywords and agency routing; choose Overwrite to include them |
 | Metadata unchanged after submission | Run Check Job Status / Apply Results |
 | Stuck active job | Recover/check it; failed/interrupted jobs offer resume or confirmed deletion |

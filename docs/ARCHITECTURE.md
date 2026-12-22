@@ -91,6 +91,9 @@ context: only photo IDs, filenames, and previews.
 Capture date is extracted for description context, so accurate EXIF matters.
 
 Nominatim reverse lookup and Wikipedia geosearch provide location candidates.
+A lookup that fails is retried once unless it is an HTTP 4xx, is never
+remembered, and then fails the photo before any model or cloud request. A valid
+reply without a location is not a failure.
 These are external network calls independent of optional cloud AI fallback.
 The configured provider/model determines where inference data is sent. This is
 not a fully offline pipeline by default.
@@ -141,8 +144,8 @@ guarantee.
 |---|---|
 | Lost upload/queue response | Recover the saved local job identity and query/upload missing previews |
 | Server restart during running job | Startup marks it interrupted; the client offers explicit Resume Job |
-| One photo times out, stays invalid, lacks GPS or is unreadable | Other photos continue; job ends failed and resumable, without agency review |
-| Three consecutive timeouts | Job stops and reports the photos not attempted |
+| One photo times out, stays invalid, fails a location lookup, lacks GPS or is unreadable | Other photos continue; job ends failed and resumable, without agency review |
+| Three consecutive model timeouts or lookup failures, in any mix | Job stops and reports the photos not attempted |
 | Model server unreachable, HTTP or configuration error | Job stops at once; completed checkpoints are retained |
 | Agency-review failure | Job becomes failed; completed batches are retained |
 | Running work no longer wanted | No server cancellation API; running jobs cannot be deleted |

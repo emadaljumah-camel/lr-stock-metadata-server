@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import re
@@ -12,7 +13,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 import httpx
 from PIL import Image
@@ -44,6 +45,21 @@ DEFAULT_HYBRID_METADATA_MODEL = (
 ).strip()
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 180
 METADATA_MAX_ATTEMPTS = 3
+LOOKUP_MAX_ATTEMPTS = 2
+LOOKUP_RETRY_DELAY_SECONDS = 2.0
+LOOKUP_TIMEOUT_SECONDS = 8
+
+_T = TypeVar("_T")
+
+
+class LocationLookupError(RuntimeError):
+    """Raised when a location service gives no usable answer.
+
+    The message must not contain coordinates or the request URL.
+    """
+
+    def __init__(self, service: str, reason: str) -> None:
+        super().__init__(f"Location lookup failed ({service}): {reason}")
 
 
 class MissingGpsError(ValueError):
@@ -119,6 +135,9 @@ def generate_metadata_for_image(
                 "ok_hybrid_local_lm",
                 [f"model={reported_model or 'not reported by the model server'}", *logs[-4:]],
             )
+        except LocationLookupError:
+            # Not a model failure: no cloud fallback.
+            raise
         except Exception as exc:
             local_error = exc
             log(f"Hybrid local path exception: {type(exc).__name__}: {exc}.")
@@ -864,6 +883,41 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _lookup_json(service: str, url: str, headers: dict, parse: Callable[[Any], _T], log_func=None) -> _T:
+    """Return the parsed reply of a location service, or raise LocationLookupError.
+
+    `parse` raises for a reply that can't be used.
+    """
+    try:
+        request = urllib.request.Request(url, headers=headers)
+    except ValueError:
+        # The original message would repeat the URL.
+        raise LocationLookupError(service, "invalid service address") from None
+    for attempt in range(1, LOOKUP_MAX_ATTEMPTS + 1):
+        retry = True
+        try:
+            with urllib.request.urlopen(request, timeout=LOOKUP_TIMEOUT_SECONDS) as response:
+                body = response.read()
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            reason = f"HTTP {exc.code}"
+            retry = exc.code >= 500
+        except (OSError, http.client.HTTPException) as exc:
+            cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            reason = "timed out" if isinstance(cause, TimeoutError) else "connection error"
+        else:
+            try:
+                return parse(json.loads(body.decode("utf-8", errors="replace")))
+            except (ValueError, TypeError, AttributeError):
+                reason = "unusable reply"
+        if log_func:
+            log_func(f"{service} lookup attempt {attempt} failed: {reason}")
+        if not retry or attempt == LOOKUP_MAX_ATTEMPTS:
+            break
+        time.sleep(LOOKUP_RETRY_DELAY_SECONDS)
+    raise LocationLookupError(service, reason)
+
+
 def _reverse_geocode_gps(gps_lat: float, gps_lon: float, log_func=None) -> dict:
     key = (round(float(gps_lat), 6), round(float(gps_lon), 6))
     if key in _reverse_geocode_cache:
@@ -902,14 +956,11 @@ def _reverse_geocode_gps(gps_lat: float, gps_lon: float, log_func=None) -> dict:
             "accept-language": "en",
         }
     )
-    try:
-        req = urllib.request.Request(
-            f"{NOMINATIM_REVERSE_URL}?{params}",
-            headers={"User-Agent": NOMINATIM_USER_AGENT, "Accept": "application/json", "Accept-Language": "en"},
-        )
-        with urllib.request.urlopen(req, timeout=8) as response:
-            data = json.loads(response.read().decode("utf-8", errors="replace"))
-        address = data.get("address") if isinstance(data, dict) else {}
+
+    def parse(data: Any) -> dict:
+        if not isinstance(data, dict) or ("error" in data and data["error"] != "Unable to geocode"):
+            raise ValueError("unusable Nominatim reply")
+        address = data.get("address")
         address = address if isinstance(address, dict) else {}
         city = normalize_english_ascii_text(_first_nonempty(address, ["city", "town", "village", "municipality", "hamlet", "suburb", "county", "state_district", "state"]))
         country = normalize_english_ascii_text(address.get("country", ""))
@@ -932,12 +983,15 @@ def _reverse_geocode_gps(gps_lat: float, gps_lon: float, log_func=None) -> dict:
                 "nearest_well_known_location": nearest,
             }
         )
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
-        result["status"] = "error"
-        result["error"] = str(exc)
-        if log_func:
-            log_func(f"Reverse geocoder unavailable: {exc}")
-    _reverse_geocode_cache[key] = result
+        return result
+
+    _reverse_geocode_cache[key] = _lookup_json(
+        "Nominatim",
+        f"{NOMINATIM_REVERSE_URL}?{params}",
+        {"User-Agent": NOMINATIM_USER_AGENT, "Accept": "application/json", "Accept-Language": "en"},
+        parse,
+        log_func,
+    )
     return result
 
 
@@ -951,22 +1005,30 @@ def _fetch_wikipedia_nearby_candidates(gps_lat: float, gps_lon: float, log_func=
     radius = max(10, min(_env_int("PHOTO_METADATA_WIKIPEDIA_RADIUS_METERS", 10000), 10000))
     limit = max(1, min(_env_int("PHOTO_METADATA_WIKIPEDIA_LIMIT", 10), 50))
     params = urllib.parse.urlencode({"action": "query", "list": "geosearch", "gscoord": f"{gps_lat:.6f}|{gps_lon:.6f}", "gsradius": str(radius), "gslimit": str(limit), "format": "json", "uselang": "en"})
-    candidates = []
-    try:
-        req = urllib.request.Request(f"{WIKIPEDIA_GEOSEARCH_URL}?{params}", headers={"User-Agent": NOMINATIM_USER_AGENT, "Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=8) as response:
-            data = json.loads(response.read().decode("utf-8", errors="replace"))
+
+    def parse(data: Any) -> list[dict]:
+        query = data.get("query") if isinstance(data, dict) and "error" not in data else None
+        found = query.get("geosearch") if isinstance(query, dict) else None
+        if not isinstance(found, list):
+            raise ValueError("unusable Wikipedia reply")
+        candidates = []
         seen = set()
-        for item in data.get("query", {}).get("geosearch", []):
+        for item in found:
             title = normalize_english_ascii_text(item.get("title", ""))
             if not title or title.lower() in seen:
                 continue
             seen.add(title.lower())
             dist = item.get("dist")
             candidates.append({"name": title, "source": "wikipedia_geosearch", "distance_km": round(float(dist) / 1000, 3) if dist is not None else None, "pageid": item.get("pageid")})
-    except Exception as exc:
-        if log_func:
-            log_func(f"Wikipedia nearby candidates unavailable: {exc}")
+        return candidates
+
+    candidates = _lookup_json(
+        "Wikipedia",
+        f"{WIKIPEDIA_GEOSEARCH_URL}?{params}",
+        {"User-Agent": NOMINATIM_USER_AGENT, "Accept": "application/json"},
+        parse,
+        log_func,
+    )
     _wikipedia_geosearch_cache[key] = candidates
     return candidates
 

@@ -12,7 +12,7 @@ from .job_store import JobConflictError, JobStore, PreviewConflictError
 
 app = FastAPI(
     title="Lightroom Stock Metadata Server",
-    version="1.3.0",
+    version="1.3.1",
     root_path="/metadata",
 )
 

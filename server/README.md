@@ -49,8 +49,9 @@ configuration environment.
 
 1. Read the preview and extract GPS/capture date from embedded metadata.
    An unreadable preview or missing GPS fails that photo before inference.
-2. Request metadata through the configured local model with a strict JSON
-   schema. Configured cloud fallback is attempted when the local path fails or
+2. Look up the location, then request metadata through the configured local
+   model with a strict JSON schema. A failed lookup fails the photo (see
+   [failure handling](#jobs-persistence-and-failure-handling)). Configured cloud fallback is attempted when the local path fails or
    is unavailable; if it also fails, the local failure is reported.
 3. Validate/normalize generated metadata and determine editorial/commercial
    classification and preliminary destination. The result's `reason` records
@@ -114,13 +115,24 @@ running jobs interrupted.
 | Invalid, empty, incomplete or schema-breaking reply | Corrective retry, up to 3 attempts for a photo (`model_max_attempts` for agency review) |
 | Server unreachable, HTTP error, invalid configuration | Job stops at once |
 
-A timeout, a reply that stays invalid, missing GPS or an unreadable preview
-belongs to one photo: the job continues and saves the others. If any photo
-failed, agency review doesn't run and the job ends `failed` and resumable, with
-one `filename: reason` error per photo. After 3 consecutive timeouts the job
-stops and reports how many photos were not attempted. Any other error stops the
-job at once and names the photo being processed. Resume processes only photos
-without a saved result, then runs agency review.
+| Location lookup outcome (Nominatim or Wikipedia) | Behavior |
+|---|---|
+| Timeout, connection error, HTTP 5xx or unusable reply | One more attempt after 2 seconds, then the photo fails |
+| HTTP 4xx, including 429 | No retry; the photo fails |
+| Valid reply without an address or nearby places | Processing continues |
+
+Only successful lookups are remembered (in memory, until restart). A failed
+lookup sends no model or cloud request for that photo. The error names the
+service and reason, without coordinates or URLs.
+
+A model timeout, a reply that stays invalid, a failed location lookup, missing
+GPS or an unreadable preview belongs to one photo: the job continues and saves
+the others. If any photo failed, agency review doesn't run and the job ends
+`failed` and resumable, with one `filename: reason` error per photo. After 3
+consecutive photos fail by model timeout or location lookup, the job stops and
+reports how many photos were not attempted. Any other error stops the job at
+once and names the photo being processed. Resume processes only photos without
+a saved result, then runs agency review.
 
 An agency-review timeout ends the job resumable and names the stage and photos.
 Completed batches stay saved. A batch is split only for an invalid reply.

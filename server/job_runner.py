@@ -8,6 +8,7 @@ from .agency_reviewer import AgencyReviewFailure, review_agency_assignments
 from .job_models import JobPhotoResult, JobProgress, JobResult
 from .job_store import JobStore
 from .photo_metadata_adapter import (
+    LocationLookupError,
     MissingGpsError,
     UnreadablePreviewError,
     generate_metadata_for_image,
@@ -15,14 +16,16 @@ from .photo_metadata_adapter import (
 from .structured_model import ModelTimeoutError, StructuredModelError
 
 
+# Failures that suggest a service is down; several in a row stop the job.
+OUTAGE_ERRORS = (ModelTimeoutError, LocationLookupError)
 # Failures that belong to one photo; the job continues with the rest.
 PHOTO_ERRORS = (
-    ModelTimeoutError,
+    *OUTAGE_ERRORS,
     StructuredModelError,
     MissingGpsError,
     UnreadablePreviewError,
 )
-MAX_CONSECUTIVE_TIMEOUTS = 3
+MAX_CONSECUTIVE_OUTAGE_FAILURES = 3
 
 
 def _reason(exc: Exception) -> str:
@@ -100,7 +103,7 @@ class JobRunner:
         total = len(request.photos)
         pending = [photo for photo in request.photos if photo.photo_id not in completed]
         failures: list[str] = []
-        consecutive_timeouts = 0
+        consecutive_outages = 0
         for index, photo in enumerate(pending):
 
             def record_failure(event: dict, photo_id: str = photo.photo_id) -> None:
@@ -128,7 +131,7 @@ class JobRunner:
                 result = JobPhotoResult(photo_id=photo.photo_id, **metadata)
                 self.store.save_checkpoint(job_id, result)
                 completed[photo.photo_id] = result
-                consecutive_timeouts = 0
+                consecutive_outages = 0
             except PHOTO_ERRORS as exc:
                 self.logger.warning(
                     "job_photo_failed job_id=%s photo_id=%s error=%s",
@@ -137,14 +140,15 @@ class JobRunner:
                     type(exc).__name__,
                 )
                 failures.append(f"{photo.original_filename}: {_reason(exc)}")
-                if isinstance(exc, ModelTimeoutError):
-                    consecutive_timeouts += 1
+                if isinstance(exc, OUTAGE_ERRORS):
+                    consecutive_outages += 1
                 else:
-                    consecutive_timeouts = 0
-                if consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS:
+                    consecutive_outages = 0
+                if consecutive_outages >= MAX_CONSECUTIVE_OUTAGE_FAILURES:
                     # Listed first so that a shortened error list still shows it.
                     notice = (
-                        f"Stopped after {MAX_CONSECUTIVE_TIMEOUTS} consecutive timeouts. "
+                        f"Stopped after {MAX_CONSECUTIVE_OUTAGE_FAILURES} consecutive "
+                        "photos failed by model timeout or location lookup. "
                         f"Photos not attempted: {len(pending) - index - 1}"
                     )
                     self._fail(
