@@ -37,6 +37,11 @@ There is no learning database or model-training component. Durable server
 storage is filesystem-based. Lightroom owns catalog changes; the server and
 model do not write the catalog directly.
 
+LM Studio owns sampling: requests carry a strict JSON schema and no temperature
+or output limit. Each request has a configured timeout, a 5-second connection
+limit and no automatic retries. Only invalid replies are retried. See
+[jobs and failure handling](../server/README.md#jobs-persistence-and-failure-handling).
+
 ## Design: recommendation, validation, application
 
 Models generate text and classification/quality judgments. Server code parses
@@ -136,7 +141,10 @@ guarantee.
 |---|---|
 | Lost upload/queue response | Recover the saved local job identity and query/upload missing previews |
 | Server restart during running job | Startup marks it interrupted; the client offers explicit Resume Job |
-| Generation/review failure | Job becomes failed; completed checkpoints are retained |
+| One photo times out, stays invalid, lacks GPS or is unreadable | Other photos continue; job ends failed and resumable, without agency review |
+| Three consecutive timeouts | Job stops and reports the photos not attempted |
+| Model server unreachable, HTTP or configuration error | Job stops at once; completed checkpoints are retained |
+| Agency-review failure | Job becomes failed; completed batches are retained |
 | Running work no longer wanted | No server cancellation API; running jobs cannot be deleted |
 | Failed/interrupted job no longer wanted | Client offers confirmed deletion of server job and local previews |
 | Catalog application error | Cached result remains for retry; earlier successful writes can remain |

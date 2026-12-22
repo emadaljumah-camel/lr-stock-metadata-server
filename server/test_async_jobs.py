@@ -266,7 +266,7 @@ class JobEndpointTests(unittest.TestCase):
 
 class ContractDefaultTests(unittest.TestCase):
     def test_default_plugin_version_matches_plugin(self) -> None:
-        self.assertEqual(job_request().plugin_version, "1.2.0")
+        self.assertEqual(job_request().plugin_version, "1.3.0")
 
     def test_runner_passes_only_preview_and_filename_to_adapter(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -285,9 +285,12 @@ class ContractDefaultTests(unittest.TestCase):
             ):
                 runner.process(job_id)
             runner.executor.shutdown(wait=True)
-            generate.assert_called_once_with(
-                str(store.preview_path(job_id, "photo-1")), "one.jpg"
+            generate.assert_called_once()
+            self.assertEqual(
+                generate.call_args.args,
+                (str(store.preview_path(job_id, "photo-1")), "one.jpg"),
             )
+            self.assertEqual(list(generate.call_args.kwargs), ["diagnostics"])
 
     def test_existing_yaml_with_upload_dir_still_loads(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -376,8 +379,8 @@ class LightroomAsyncContractTests(unittest.TestCase):
 
     def test_plugin_sends_no_context_and_reports_new_version(self) -> None:
         self.assertNotIn("context", self.submit_source.lower())
-        self.assertIn('plugin_version = "1.2.0"', self.submit_source)
-        self.assertIn("major = 1, minor = 2, revision = 0", self.info_source)
+        self.assertIn('plugin_version = "1.3.0"', self.submit_source)
+        self.assertIn("major = 1, minor = 3, revision = 0", self.info_source)
 
     def test_submit_returns_after_queue_acknowledgement(self) -> None:
         self.assertIn("JobClient.submit", self.submit_source)
@@ -398,6 +401,12 @@ class LightroomAsyncContractTests(unittest.TestCase):
         self.assertIn("completed_result.json", self.check_source)
         self.assertIn("Delete Job", self.check_source)
         self.assertIn("JobClient.delete", self.check_source)
+
+    def test_failed_job_dialog_caps_the_error_list(self) -> None:
+        self.assertIn("local MAX_LISTED_ERRORS = 20", self.check_source)
+        self.assertIn('"and " .. tostring(#errors - MAX_LISTED_ERRORS) .. " more"', self.check_source)
+        self.assertIn("summarizeErrors(status.errors or {})", self.check_source)
+        self.assertIn('"Resume Job",\n                "More Options"', self.check_source)
 
     def test_result_apply_batches_catalog_writes_and_reuses_keywords(self) -> None:
         self.assertIn("local APPLY_BATCH_SIZE = 25", self.check_source)

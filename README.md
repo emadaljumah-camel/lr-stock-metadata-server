@@ -26,7 +26,7 @@ download and apply the finished metadata.
 
 | Component | Requirement and evidence |
 |---|---|
-| Lightroom | Lightroom Classic, separately installed and licensed. The plug-in declares SDK/minimum 6.0 and version 1.2.0. No tested Lightroom release matrix is established. |
+| Lightroom | Lightroom Classic, separately installed and licensed. The plug-in declares SDK/minimum 6.0 and version 1.3.0. No tested Lightroom release matrix is established. |
 | Python | Source uses Python 3.10+ syntax. The existing Windows Python 3.14.4 environment passed 43 mocked/unit tests during this documentation review; other versions were not tested in this review. |
 | Model server | LM Studio or a compatible OpenAI-style endpoint with an image-capable model loaded. Model IDs are configurable, not a tested compatibility list. |
 | Photos | Every submitted photo needs GPS in the catalog, and Lightroom must export JPEG previews with readable GPS EXIF. The server rejects previews without GPS. |
@@ -100,6 +100,11 @@ Invoke-RestMethod http://localhost:1234/v1/models
 built-in defaults apply. This differs from many applications. An environment
 variable will not override an already populated YAML setting. The selected
 configuration is read at import/startup; restart after changes.
+
+Set temperature and output limits in LM Studio; the server sends neither.
+`models.request_timeout_seconds` (180) and
+`metadata.agency_review.request_timeout_seconds` (900) limit how long it waits
+for a reply. See [server configuration](server/README.md#configuration).
 
 The configuration example uses port **8003**, but the plug-in's initial URL
 uses **8008**. Set the plug-in URL explicitly in step 4. If no configuration is
@@ -257,6 +262,8 @@ Only one active client job is tracked at a time. Use
 |---|---|
 | Upload response lost | Recover the saved job; acknowledged previews need not be uploaded again |
 | Server running | Check later; there is no running-job cancel endpoint |
+| Some photos failed | The others are saved; the dialog lists up to 20 `filename: reason` lines. Resume Job retries only the unfinished photos |
+| Model stalled | The job stops after 3 consecutive timeouts and says how many photos were not attempted |
 | Failed/interrupted server job | Choose Resume Job; completed photo/review checkpoints can be reused |
 | Failed/interrupted job no longer wanted | More Options offers confirmed deletion of server artifacts and local previews |
 | Result downloaded but application failed | Cached results remain for retry; inspect possibly changed photos first |
@@ -279,7 +286,8 @@ all catalog metadata.
 1. Finish the active job or delete it before updating. Stop the server and
    close/reload Lightroom as appropriate. Update the server and plug-in
    together: version 1.2.0 removed the photo `context` field, so unfinished jobs
-   created by 1.1.0 cannot be resumed.
+   created by 1.1.0 cannot be resumed. From 1.3.0, set temperature in LM Studio
+   before restarting; old temperature and token settings are ignored.
 2. Back up the catalog, private YAML, configured job directories, and local
    plug-in state.
 3. Check `git status --short` and preserve local edits. For a clean checkout,
@@ -323,7 +331,7 @@ See [SECURITY.md](SECURITY.md) before sharing data or enabling network access.
 Run the automated suites from the repository root:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter -q
+.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter server.test_job_reliability -q
 ```
 
 These use mocks and synthetic fixtures.

@@ -12,6 +12,18 @@ local pluginConfig = require "PluginConfig"
 
 local prefs = LrPrefs.prefsForPlugin()
 local APPLY_BATCH_SIZE = 25
+local MAX_LISTED_ERRORS = 20
+
+local function summarizeErrors(errors)
+    local lines = {}
+    for index = 1, math.min(#errors, MAX_LISTED_ERRORS) do
+        lines[#lines + 1] = tostring(errors[index])
+    end
+    if #errors > MAX_LISTED_ERRORS then
+        lines[#lines + 1] = "and " .. tostring(#errors - MAX_LISTED_ERRORS) .. " more"
+    end
+    return table.concat(lines, "\n")
+end
 
 local function repairManifestFilenames(manifest)
     local changed = false
@@ -210,7 +222,7 @@ LrTasks.startAsyncTask(function()
             return
         end
         if status.status == "failed" or status.status == "interrupted" then
-            local errors = table.concat(status.errors or {}, "\n")
+            local errors = summarizeErrors(status.errors or {})
             local resume = LrDialogs.confirm(
                 "Stock metadata job interrupted",
                 errors ~= "" and errors or "The job can be resumed from its checkpoint.",

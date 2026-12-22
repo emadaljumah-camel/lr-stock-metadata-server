@@ -55,7 +55,7 @@ Run **Library > Plug-in Extras > Check Job Status / Apply Results**.
 |---|---|
 | Submitting | Recover saved manifest and missing uploads |
 | Running | Show progress; check again later |
-| Failed/interrupted | Offer Resume Job or More Options for confirmed deletion |
+| Failed/interrupted | Show up to 20 error lines and a count of the rest; offer Resume Job or More Options for confirmed deletion |
 | Completed | Download, validate, cache, and apply results |
 | Downloaded after application failure | Retry from cached results |
 | Applied | Report that the job has already been applied |

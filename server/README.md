@@ -24,11 +24,21 @@ not invitations to fall back to the environment. Restart after edits.
 | `server.max_job_workers` | 1; use one Uvicorn process with this filesystem store |
 | `models.lm_studio_base_url` | `http://localhost:1234/v1` |
 | `models.hybrid_local_model` | Exact loaded image-capable model ID; template value is an example, not a compatibility guarantee |
+| `models.request_timeout_seconds` | 180; wait for one per-photo reply |
+| `metadata.agency_review.request_timeout_seconds` | 900; wait for each agency-review reply |
 | `models.allow_cloud_fallback` | false |
 | `models.fallback_provider` | gemini or openai |
 | Provider API keys | Keep YAML cloud keys blank and use `GEMINI_API_KEY` or `OPENAI_API_KEY` |
 | `metadata.agency_review` | Comparative sequence-review settings |
 | `geocoding` | Nominatim reverse lookup and Wikipedia nearby lookup |
+
+Both timeouts are YAML only and must be positive finite numbers; anything else
+is rejected before a request is sent. Connecting has a separate 5-second limit,
+and the client makes no automatic retries.
+
+No temperature or output limit is sent to LM Studio. **Set temperature in LM
+Studio.** Retired temperature and token settings left in a private file are
+ignored.
 
 The launcher reads selected host/port and starts `server.main:app` from the
 repository root. It expects the repository `.venv`. For a different server
@@ -38,11 +48,14 @@ configuration environment.
 ## Processing and routing
 
 1. Read the preview and extract GPS/capture date from embedded metadata.
-   Missing readable GPS fails the current hybrid path before inference.
-2. Request metadata through the configured local model. Configured cloud
-   fallback is attempted when the local path fails or is unavailable.
+   An unreadable preview or missing GPS fails that photo before inference.
+2. Request metadata through the configured local model with a strict JSON
+   schema. Configured cloud fallback is attempted when the local path fails or
+   is unavailable; if it also fails, the local failure is reported.
 3. Validate/normalize generated metadata and determine editorial/commercial
-   classification and preliminary destination.
+   classification and preliminary destination. The result's `reason` records
+   the model name the server reported; `agency_review.json` lists the reported
+   names in its `summary`.
 4. Persist each completed photo result in a job checkpoint.
 5. If enabled, review related photos comparatively for technical merit,
    Getty suitability, and duplicate/sequence diversity.
@@ -74,7 +87,7 @@ Declared route paths in [main.py](main.py):
 
 All metadata generation goes through jobs. Model, LM Studio URL, agency style,
 and routing thresholds come from configuration only; requests cannot override
-them. Plug-in version 1.2.0 is the matching client; manifests containing
+them. Plug-in version 1.3.0 is the matching client; manifests containing
 `context` are rejected.
 
 There is no running-job cancellation route. Deletion is not rollback.
@@ -95,6 +108,24 @@ final results. Files use temporary writes and atomic replacement individually.
 from persisted checkpoints after explicit requeueing. Startup marks previously
 running jobs interrupted.
 
+| Model request outcome | Behavior |
+|---|---|
+| Timeout | One request only; no retry |
+| Invalid, empty, incomplete or schema-breaking reply | Corrective retry, up to 3 attempts for a photo (`model_max_attempts` for agency review) |
+| Server unreachable, HTTP error, invalid configuration | Job stops at once |
+
+A timeout, a reply that stays invalid, missing GPS or an unreadable preview
+belongs to one photo: the job continues and saves the others. If any photo
+failed, agency review doesn't run and the job ends `failed` and resumable, with
+one `filename: reason` error per photo. After 3 consecutive timeouts the job
+stops and reports how many photos were not attempted. Any other error stops the
+job at once and names the photo being processed. Resume processes only photos
+without a saved result, then runs agency review.
+
+An agency-review timeout ends the job resumable and names the stage and photos.
+Completed batches stay saved. A batch is split only for an invalid reply.
+Failed requests, including timeouts, are saved to the job's diagnostics.
+
 A reused client ID with identical inputs reuses the job; changed input
 conflicts. Upload hashes detect conflicting bytes. Completed jobs return their
 existing completion state instead of regenerating on another run request.
@@ -108,7 +139,7 @@ and diagnostic data.
 From the repository root:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter -q
+.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter server.test_job_reliability -q
 ```
 
 See [architecture](../docs/ARCHITECTURE.md) and [security](../SECURITY.md).

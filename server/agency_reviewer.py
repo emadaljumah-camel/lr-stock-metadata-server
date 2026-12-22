@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import json
-import math
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-import httpx
 from PIL import Image, ImageDraw, ImageFont
 
 from .config import int_setting, setting
@@ -20,25 +19,65 @@ from .photo_metadata_adapter import (
     create_resized_jpeg,
     encode_image_to_base64,
     normalize_agency_routing_thresholds,
-    normalize_lm_studio_base_url,
 )
 from .structured_model import (
     FailureCallback,
+    ModelNameCallback,
+    ModelTimeoutError,
     StructuredModelError,
     call_structured_completion,
+    read_request_timeout,
 )
 
 
 AGENCY_REVIEW_SCHEMA_VERSION = 6
 DEFAULT_MODEL_MAX_ATTEMPTS = 3
-DEFAULT_MODEL_RETRY_MAX_TOKENS = 8000
 COMMERCIAL_RECOVERY_MAX_ATTEMPTS = DEFAULT_MODEL_MAX_ATTEMPTS
-DEFAULT_AGENCY_TEMPERATURE = 0.1
-DEFAULT_AGENCY_RETRY_TEMPERATURE = 0.0
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 900
 
 
-class AgencyReviewConfigurationError(RuntimeError):
-    """Raised when an agency-review configuration value is invalid."""
+class AgencyReviewFailure(RuntimeError):
+    """An agency-review failure that can be traced to particular photos."""
+
+    def __init__(self, reason: str, photo_ids: list[str]) -> None:
+        self.reason = reason
+        self.photo_ids = photo_ids
+        super().__init__(f"{reason}: {', '.join(photo_ids)}")
+
+
+@contextmanager
+def _name_failed_photos(stage: str, photos: list):
+    """Attach the affected photos to a timeout or a single-photo invalid reply."""
+    photo_ids = [item.photo_id for item in photos]
+    try:
+        yield
+    except ModelTimeoutError as exc:
+        raise AgencyReviewFailure(
+            f"Agency review timed out during {stage}", photo_ids
+        ) from exc
+    except StructuredModelError as exc:
+        if len(photo_ids) != 1:
+            raise
+        detail = " ".join(str(exc).split())[:300]
+        raise AgencyReviewFailure(
+            f"Agency review reply stayed invalid during {stage} ({detail})",
+            photo_ids,
+        ) from exc
+
+
+def _create_review_client():
+    timeout_seconds = read_request_timeout(
+        "metadata.agency_review.request_timeout_seconds",
+        DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    )
+    base_url = str(
+        setting(
+            "models.lm_studio_base_url",
+            DEFAULT_LM_STUDIO_BASE_URL,
+            "LM_STUDIO_BASE_URL",
+        )
+    ).strip()
+    return create_lm_studio_client(base_url, timeout_seconds)
 
 
 def _bool_setting(path: str, default: bool, *env_names: str) -> bool:
@@ -53,39 +92,6 @@ def _float_setting(path: str, default: float, *env_names: str) -> float:
         return float(setting(path, default, *env_names))
     except (TypeError, ValueError):
         return default
-
-
-def _read_agency_temperature(path: str, default: float) -> float:
-    raw = setting(path, default)  # YAML only; no environment override.
-    if isinstance(raw, bool):
-        raise AgencyReviewConfigurationError(
-            f"Invalid {path} value {raw!r}: expected a number."
-        )
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        raise AgencyReviewConfigurationError(
-            f"Invalid {path} value {raw!r}: expected a number."
-        ) from None
-    if not math.isfinite(value):
-        raise AgencyReviewConfigurationError(
-            f"Invalid {path} value {raw!r}: expected a finite number."
-        )
-    return value
-
-
-def _agency_temperatures(is_local: bool) -> tuple[float, float]:
-    if not is_local:
-        return DEFAULT_AGENCY_TEMPERATURE, DEFAULT_AGENCY_RETRY_TEMPERATURE
-    return (
-        _read_agency_temperature(
-            "metadata.agency_review.temperature", DEFAULT_AGENCY_TEMPERATURE
-        ),
-        _read_agency_temperature(
-            "metadata.agency_review.retry_temperature",
-            DEFAULT_AGENCY_RETRY_TEMPERATURE,
-        ),
-    )
 
 
 def _decision_response_format(
@@ -413,16 +419,19 @@ def review_agency_assignments(
             "PHOTO_METADATA_AGENCY_REVIEW_MODEL_MAX_ATTEMPTS",
         ),
     )
-    model_retry_max_tokens = max(
-        4000,
-        int_setting(
-            "metadata.agency_review.model_retry_max_tokens",
-            DEFAULT_MODEL_RETRY_MAX_TOKENS,
-            "PHOTO_METADATA_AGENCY_REVIEW_RETRY_MAX_TOKENS",
-        ),
-    )
 
     state = _normalize_checkpoint(checkpoint)
+    reported_models: list[str] = list(
+        state.get("summary", {}).get("reported_models", [])
+    )
+
+    def record_model(name: str | None) -> None:
+        label = name or "not reported"
+        if label not in reported_models:
+            reported_models.append(label)
+        # Kept in the checkpoint so that a resumed job still lists earlier names.
+        state["summary"] = {"reported_models": list(reported_models)}
+
     windows = _build_windows(results, batch_size, overlap)
     completed_photo_ids = _completed_photo_ids(state, windows)
     if progress:
@@ -437,14 +446,7 @@ def review_agency_assignments(
         if _saved_window_is_valid(saved, expected_ids):
             continue
         if client is None:
-            base_url = str(
-                setting(
-                    "models.lm_studio_base_url",
-                    DEFAULT_LM_STUDIO_BASE_URL,
-                    "LM_STUDIO_BASE_URL",
-                )
-            ).strip()
-            client = create_lm_studio_client(base_url)
+            client = _create_review_client()
         decisions = _review_window_with_fallback(
             client=client,
             model=model,
@@ -455,7 +457,7 @@ def review_agency_assignments(
             minimum_technical_score=minimum_technical_score,
             minimum_getty_score=minimum_getty_score,
             max_attempts=model_max_attempts,
-            retry_max_tokens=model_retry_max_tokens,
+            on_model=record_model,
             saved=saved,
             save_child=lambda child_id, child_ids, child_decisions: (
                 _save_review_child(
@@ -508,14 +510,7 @@ def review_agency_assignments(
             if _saved_window_is_valid(saved, expected_ids):
                 continue
             if client is None:
-                base_url = str(
-                    setting(
-                        "models.lm_studio_base_url",
-                        DEFAULT_LM_STUDIO_BASE_URL,
-                        "LM_STUDIO_BASE_URL",
-                    )
-                ).strip()
-                client = create_lm_studio_client(base_url)
+                client = _create_review_client()
             decisions = _call_commercial_recovery_model(
                 client=client,
                 model=model,
@@ -527,8 +522,8 @@ def review_agency_assignments(
                 minimum_getty_score=commercial_recovery_minimum_getty_score,
                 task=f"commercial_recovery/{window_id}",
                 max_attempts=model_max_attempts,
-                retry_max_tokens=model_retry_max_tokens,
                 diagnostics=diagnostics,
+                on_model=record_model,
             )
             state["commercial_recovery_windows"][window_id] = {
                 "photo_ids": expected_ids,
@@ -557,14 +552,7 @@ def review_agency_assignments(
         saved = state.get("global_finalist")
         if not _saved_dedup_window_is_valid(saved, expected_ids):
             if client is None:
-                base_url = str(
-                    setting(
-                        "models.lm_studio_base_url",
-                        DEFAULT_LM_STUDIO_BASE_URL,
-                        "LM_STUDIO_BASE_URL",
-                    )
-                ).strip()
-                client = create_lm_studio_client(base_url)
+                client = _create_review_client()
             decisions = _call_dedup_model(
                 client=client,
                 model=model,
@@ -575,8 +563,8 @@ def review_agency_assignments(
                 maximum_per_sequence=maximum_per_sequence,
                 task="agency_finalist/global",
                 max_attempts=model_max_attempts,
-                retry_max_tokens=max(model_retry_max_tokens, 12000),
                 diagnostics=diagnostics,
+                on_model=record_model,
             )
             state["global_finalist"] = {
                 "photo_ids": expected_ids,
@@ -612,6 +600,7 @@ def review_agency_assignments(
         "target_getty_ratio": target_getty_ratio,
         "target_reached": final_getty_count / len(results) >= target_getty_ratio,
         "target_enforced": False,
+        "reported_models": list(reported_models),
     }
     save_checkpoint(state)
     if set(final_decisions) != set(by_id):
@@ -655,12 +644,12 @@ def _review_window_with_fallback(
     minimum_technical_score: int,
     minimum_getty_score: int,
     max_attempts: int,
-    retry_max_tokens: int,
     saved: object,
     save_child: Callable[
         [str, list[str], list[AgencyReviewDecision]], None
     ],
     diagnostics: FailureCallback | None,
+    on_model: ModelNameCallback | None = None,
 ) -> list[AgencyReviewDecision]:
     saved_children = (
         saved.get("children", {})
@@ -688,8 +677,8 @@ def _review_window_with_fallback(
                 minimum_getty_score=minimum_getty_score,
                 task=segment_id,
                 max_attempts=max_attempts,
-                retry_max_tokens=retry_max_tokens,
                 diagnostics=diagnostics,
+                on_model=on_model,
             )
         except StructuredModelError:
             if len(segment) == 1:
@@ -721,8 +710,8 @@ def _review_window_with_fallback(
             minimum_getty_score=minimum_getty_score,
             task=f"agency_review/{window_id}",
             max_attempts=max_attempts,
-            retry_max_tokens=retry_max_tokens,
             diagnostics=diagnostics,
+            on_model=on_model,
         )
     except StructuredModelError:
         if len(window) == 1:
@@ -765,8 +754,8 @@ def _call_review_model(
     minimum_getty_score: int,
     task: str = "agency_review",
     max_attempts: int = DEFAULT_MODEL_MAX_ATTEMPTS,
-    retry_max_tokens: int = DEFAULT_MODEL_RETRY_MAX_TOKENS,
     diagnostics: FailureCallback | None = None,
+    on_model: ModelNameCallback | None = None,
 ) -> list[AgencyReviewDecision]:
     content: list[dict] = [
         {
@@ -793,33 +782,28 @@ def _call_review_model(
             ]
         )
     expected_ids = [item.photo_id for item in window]
-    local = _uses_lm_studio_provider(client)
-    temperature, retry_temperature = _agency_temperatures(local)
-    return call_structured_completion(
-        client=client,
-        model=model,
-        messages=[
-            {
-                "role": "system",
-                "content": _build_review_system_prompt(
-                    thresholds,
-                    minimum_technical_score,
-                    minimum_getty_score,
-                ),
-            },
-            {"role": "user", "content": content},
-        ],
-        response_format=_agency_review_response_format(),
-        parser=lambda data: _parse_decisions(data, expected_ids),
-        task=task,
-        max_attempts=max_attempts,
-        max_tokens=4000,
-        retry_max_tokens=retry_max_tokens,
-        omit_max_tokens=local,
-        temperature=temperature,
-        retry_temperature=retry_temperature,
-        on_failure=diagnostics,
-    )
+    with _name_failed_photos(task, window):
+        return call_structured_completion(
+            client=client,
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": _build_review_system_prompt(
+                        thresholds,
+                        minimum_technical_score,
+                        minimum_getty_score,
+                    ),
+                },
+                {"role": "user", "content": content},
+            ],
+            response_format=_agency_review_response_format(),
+            parser=lambda data: _parse_decisions(data, expected_ids),
+            task=task,
+            max_attempts=max_attempts,
+            on_failure=diagnostics,
+            on_model=on_model,
+        )
 
 
 def _call_commercial_recovery_model(
@@ -832,8 +816,8 @@ def _call_commercial_recovery_model(
     minimum_getty_score: int,
     task: str = "commercial_recovery",
     max_attempts: int = COMMERCIAL_RECOVERY_MAX_ATTEMPTS,
-    retry_max_tokens: int = DEFAULT_MODEL_RETRY_MAX_TOKENS,
     diagnostics: FailureCallback | None = None,
+    on_model: ModelNameCallback | None = None,
 ) -> list[AgencyReviewDecision]:
     content: list[dict] = [
         {
@@ -860,83 +844,27 @@ def _call_commercial_recovery_model(
             ]
         )
     expected_ids = [item.photo_id for item in window]
-    local = _uses_lm_studio_provider(client)
-    temperature, retry_temperature = _agency_temperatures(local)
-    return call_structured_completion(
-        client=client,
-        model=model,
-        messages=[
-            {
-                "role": "system",
-                "content": _build_commercial_recovery_system_prompt(
-                    minimum_technical_score,
-                    minimum_getty_score,
-                ),
-            },
-            {"role": "user", "content": content},
-        ],
-        response_format=_commercial_recovery_response_format(),
-        parser=lambda data: _parse_decisions(data, expected_ids),
-        task=task,
-        max_attempts=max_attempts,
-        max_tokens=3000,
-        retry_max_tokens=retry_max_tokens,
-        omit_max_tokens=local,
-        temperature=temperature,
-        retry_temperature=retry_temperature,
-        on_failure=diagnostics,
-    )
-
-
-def _canonical_lm_studio_endpoint(value: str) -> str | None:
-    """Return the SDK-normalized form of an LM Studio HTTP endpoint.
-
-    The OpenAI SDK parses its base URL with ``httpx.URL``, which lowercases
-    scheme and hostname, drops explicit default ports (``80`` for HTTP and
-    ``443`` for HTTPS) and keeps a trailing slash. Canonicalizing both the
-    configured and client URLs through the same class makes equivalent
-    spellings compare equal. Nondefault ports, hosts and paths otherwise
-    remain exact, so genuinely different endpoints are never conflated.
-    """
-    raw = (value or "").strip()
-    if not raw:
-        return None
-    prepared = normalize_lm_studio_base_url(raw)
-    try:
-        url = httpx.URL(prepared)
-    except (httpx.InvalidURL, ValueError):
-        return None
-    if not url.scheme or not url.host:
-        return None
-    return str(url)
-
-
-def _uses_lm_studio_provider(client) -> bool:
-    """Return True when the client targets the configured LM Studio endpoint.
-
-    Identification compares canonical endpoint identities rather than raw
-    strings, so an equivalent configured spelling (case or trailing slash)
-    matches the URL the SDK serializes. It uses the app's existing LM Studio
-    provider configuration (``models.lm_studio_base_url``), not model names
-    or a blanket loopback rule, so requests aimed at any other provider keep
-    their app-supplied token budgets.
-    """
-    raw_base_url = getattr(client, "base_url", None)
-    if raw_base_url is None:
-        return False
-    client_endpoint = _canonical_lm_studio_endpoint(str(raw_base_url))
-    if client_endpoint is None:
-        return False
-    configured_endpoint = _canonical_lm_studio_endpoint(
-        str(
-            setting(
-                "models.lm_studio_base_url",
-                DEFAULT_LM_STUDIO_BASE_URL,
-                "LM_STUDIO_BASE_URL",
-            )
+    with _name_failed_photos(task, window):
+        return call_structured_completion(
+            client=client,
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": _build_commercial_recovery_system_prompt(
+                        minimum_technical_score,
+                        minimum_getty_score,
+                    ),
+                },
+                {"role": "user", "content": content},
+            ],
+            response_format=_commercial_recovery_response_format(),
+            parser=lambda data: _parse_decisions(data, expected_ids),
+            task=task,
+            max_attempts=max_attempts,
+            on_failure=diagnostics,
+            on_model=on_model,
         )
-    )
-    return client_endpoint == configured_endpoint
 
 
 def _call_dedup_model(
@@ -950,8 +878,8 @@ def _call_dedup_model(
     maximum_per_sequence: int,
     task: str = "agency_finalist",
     max_attempts: int = DEFAULT_MODEL_MAX_ATTEMPTS,
-    retry_max_tokens: int = 12000,
     diagnostics: FailureCallback | None = None,
+    on_model: ModelNameCallback | None = None,
 ) -> list[AgencyDedupDecision]:
     metadata = [
         {
@@ -992,37 +920,32 @@ def _call_dedup_model(
             ]
         )
     expected_ids = [item.photo_id for item in window]
-    local = _uses_lm_studio_provider(client)
-    temperature, retry_temperature = _agency_temperatures(local)
-    proposed = call_structured_completion(
-        client=client,
-        model=model,
-        messages=[
-            {
-                "role": "system",
-                "content": _build_dedup_system_prompt(
-                    preferred_per_sequence,
-                    maximum_per_sequence,
-                ),
-            },
-            {"role": "user", "content": content},
-        ],
-        response_format=_global_dedup_response_format(maximum_per_sequence),
-        parser=lambda data: _parse_global_duplicate_groups(
-            data,
-            expected_ids,
-            provisional_decisions,
-            maximum_per_sequence,
-        ),
-        task=task,
-        max_attempts=max_attempts,
-        max_tokens=8000,
-        retry_max_tokens=retry_max_tokens,
-        omit_max_tokens=local,
-        temperature=temperature,
-        retry_temperature=retry_temperature,
-        on_failure=diagnostics,
-    )
+    with _name_failed_photos("the duplicate check", window):
+        proposed = call_structured_completion(
+            client=client,
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": _build_dedup_system_prompt(
+                        preferred_per_sequence,
+                        maximum_per_sequence,
+                    ),
+                },
+                {"role": "user", "content": content},
+            ],
+            response_format=_global_dedup_response_format(maximum_per_sequence),
+            parser=lambda data: _parse_global_duplicate_groups(
+                data,
+                expected_ids,
+                provisional_decisions,
+                maximum_per_sequence,
+            ),
+            task=task,
+            max_attempts=max_attempts,
+            on_failure=diagnostics,
+            on_model=on_model,
+        )
     return _confirm_global_duplicate_groups(
         client=client,
         model=model,
@@ -1033,8 +956,8 @@ def _call_dedup_model(
         maximum_per_sequence=maximum_per_sequence,
         task=f"{task}/confirmation",
         max_attempts=max_attempts,
-        retry_max_tokens=retry_max_tokens,
         diagnostics=diagnostics,
+        on_model=on_model,
     )
 
 
@@ -1049,8 +972,8 @@ def _confirm_global_duplicate_groups(
     maximum_per_sequence: int,
     task: str = "agency_finalist/confirmation",
     max_attempts: int = DEFAULT_MODEL_MAX_ATTEMPTS,
-    retry_max_tokens: int = DEFAULT_MODEL_RETRY_MAX_TOKENS,
     diagnostics: FailureCallback | None = None,
+    on_model: ModelNameCallback | None = None,
 ) -> list[AgencyDedupDecision]:
     by_id = {item.photo_id: item for item in candidates}
     order = {item.photo_id: index for index, item in enumerate(candidates)}
@@ -1071,8 +994,8 @@ def _confirm_global_duplicate_groups(
             maximum_per_sequence=maximum_per_sequence,
             task=f"{task}/{sequence_id}",
             max_attempts=max_attempts,
-            retry_max_tokens=retry_max_tokens,
             diagnostics=diagnostics,
+            on_model=on_model,
         )
         if not same_sequence:
             for photo_id in photo_ids:
@@ -1115,8 +1038,8 @@ def _call_duplicate_confirmation_model(
     maximum_per_sequence: int,
     task: str = "agency_duplicate_confirmation",
     max_attempts: int = DEFAULT_MODEL_MAX_ATTEMPTS,
-    retry_max_tokens: int = DEFAULT_MODEL_RETRY_MAX_TOKENS,
     diagnostics: FailureCallback | None = None,
+    on_model: ModelNameCallback | None = None,
 ) -> tuple[bool, list[str], str]:
     content: list[dict] = [
         {
@@ -1155,35 +1078,30 @@ def _call_duplicate_confirmation_model(
             ]
         )
     expected_ids = [item.photo_id for item in group]
-    local = _uses_lm_studio_provider(client)
-    temperature, retry_temperature = _agency_temperatures(local)
-    return call_structured_completion(
-        client=client,
-        model=model,
-        messages=[
-            {
-                "role": "system",
-                "content": _build_duplicate_confirmation_system_prompt(
-                    maximum_per_sequence
-                ),
-            },
-            {"role": "user", "content": content},
-        ],
-        response_format=_duplicate_confirmation_response_format(
-            maximum_per_sequence
-        ),
-        parser=lambda data: _parse_duplicate_confirmation(
-            data, expected_ids, maximum_per_sequence
-        ),
-        task=task,
-        max_attempts=max_attempts,
-        max_tokens=4000,
-        retry_max_tokens=retry_max_tokens,
-        omit_max_tokens=local,
-        temperature=temperature,
-        retry_temperature=retry_temperature,
-        on_failure=diagnostics,
-    )
+    with _name_failed_photos("duplicate confirmation", group):
+        return call_structured_completion(
+            client=client,
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": _build_duplicate_confirmation_system_prompt(
+                        maximum_per_sequence
+                    ),
+                },
+                {"role": "user", "content": content},
+            ],
+            response_format=_duplicate_confirmation_response_format(
+                maximum_per_sequence
+            ),
+            parser=lambda data: _parse_duplicate_confirmation(
+                data, expected_ids, maximum_per_sequence
+            ),
+            task=task,
+            max_attempts=max_attempts,
+            on_failure=diagnostics,
+            on_model=on_model,
+        )
 
 
 def _create_global_contact_sheets(
@@ -1940,9 +1858,18 @@ def _normalize_checkpoint(checkpoint: dict) -> dict:
     windows = checkpoint.get("windows")
     if not isinstance(windows, dict):
         windows = {}
+    summary = checkpoint.get("summary")
+    reported_models = (
+        summary.get("reported_models") if isinstance(summary, dict) else None
+    )
     return {
         "schema_version": AGENCY_REVIEW_SCHEMA_VERSION,
         "windows": windows,
+        **(
+            {"summary": {"reported_models": list(reported_models)}}
+            if isinstance(reported_models, list)
+            else {}
+        ),
         **(
             {"commercial_recovery_windows": checkpoint["commercial_recovery_windows"]}
             if isinstance(checkpoint.get("commercial_recovery_windows"), dict)

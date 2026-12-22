@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import json
-import math
 import os
 import re
 import time
@@ -15,9 +14,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import httpx
 from PIL import Image
 
 from .config import int_setting, setting
+from .structured_model import (
+    CONNECT_TIMEOUT_SECONDS,
+    FailureCallback,
+    ModelConfigurationError,
+    call_structured_completion,
+    read_request_timeout,
+)
 
 
 VALID_SELECTED_AGENCIES = {"getty", "adobe_shutterstock"}
@@ -35,11 +42,16 @@ DEFAULT_HYBRID_METADATA_MODEL = (
     or str(setting("models.hybrid_local_fact_model", "", "HYBRID_LOCAL_FACT_MODEL"))
     or DEFAULT_LM_STUDIO_MODEL
 ).strip()
-DEFAULT_HYBRID_METADATA_TEMPERATURE = 0.2
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 180
+METADATA_MAX_ATTEMPTS = 3
 
 
-class MetadataConfigurationError(RuntimeError):
-    """Raised when a metadata configuration value is invalid."""
+class MissingGpsError(ValueError):
+    """Raised when a preview has no readable GPS position."""
+
+
+class UnreadablePreviewError(ValueError):
+    """Raised when a preview image can't be read."""
 
 
 DEFAULT_CLOUD_PROVIDER = str(setting("models.fallback_provider", "gemini", "PHOTO_METADATA_FALLBACK_PROVIDER")).strip().lower()
@@ -54,17 +66,22 @@ _reverse_geocode_cache: dict[tuple[float, float], dict] = {}
 _wikipedia_geosearch_cache: dict[tuple[float, float], list[dict]] = {}
 
 
-def generate_metadata_for_image(image_path: str, original_filename: str) -> dict:
+def generate_metadata_for_image(
+    image_path: str,
+    original_filename: str,
+    diagnostics: FailureCallback | None = None,
+) -> dict:
     """Generate Lightroom-ready stock metadata using the configured hybrid model path."""
     path = Path(image_path)
     agency_style = str(setting("metadata.agency_style", "generic", "PHOTO_METADATA_AGENCY_STYLE")).strip()
     thresholds = normalize_agency_routing_thresholds(
         setting("metadata.agency_routing_thresholds", DEFAULT_AGENCY_ROUTING_THRESHOLDS)
     )
+    _require_readable_preview(path)
     date_str = _extract_date_created_from_image(path)
     gps_lat, gps_lon = _extract_gps_from_image(path)
     if gps_lat is None or gps_lon is None:
-        raise ValueError(
+        raise MissingGpsError(
             "GPS latitude and longitude are required for the hybrid metadata path. "
             "The exported preview JPEG has no readable GPS EXIF."
         )
@@ -75,12 +92,15 @@ def generate_metadata_for_image(image_path: str, original_filename: str) -> dict
 
     # Hybrid path: local/primary first, then configured cloud fallback.
     local_model = DEFAULT_HYBRID_METADATA_MODEL
-    local_error_status = ""
-    local_error_raw = ""
+    local_error: Exception
     if local_model:
+        # An invalid timeout is rejected here, before any request is sent.
+        timeout_seconds = read_request_timeout(
+            "models.request_timeout_seconds", DEFAULT_REQUEST_TIMEOUT_SECONDS
+        )
         try:
-            client = create_lm_studio_client(DEFAULT_LM_STUDIO_BASE_URL)
-            result, status, raw = call_hybrid_local_lm_for_metadata(
+            client = create_lm_studio_client(DEFAULT_LM_STUDIO_BASE_URL, timeout_seconds)
+            result, reported_model = call_hybrid_local_lm_for_metadata(
                 client=client,
                 metadata_model=local_model,
                 image_path=path,
@@ -91,42 +111,54 @@ def generate_metadata_for_image(image_path: str, original_filename: str) -> dict
                 agency_style=agency_style,
                 agency_routing_thresholds=thresholds,
                 log_func=log,
+                diagnostics=diagnostics,
             )
-            if status.startswith("ok_") and result is not None:
-                return _to_api_response(result, date_str, status, logs)
-            local_error_status = status
-            local_error_raw = raw
-            log(f"Hybrid local path failed: {status}.")
+            return _to_api_response(
+                result,
+                date_str,
+                "ok_hybrid_local_lm",
+                [f"model={reported_model or 'not reported by the model server'}", *logs[-4:]],
+            )
         except Exception as exc:
-            local_error_status = f"hybrid_local_exception_{type(exc).__name__}"
-            local_error_raw = str(exc)
+            local_error = exc
             log(f"Hybrid local path exception: {type(exc).__name__}: {exc}.")
     else:
-        local_error_status = "hybrid_local_metadata_model_missing"
-        local_error_raw = "Hybrid local metadata model id is empty."
+        local_error = ModelConfigurationError("Hybrid local metadata model id is empty.")
         log("Hybrid local metadata model is not configured.")
 
     if not ALLOW_CLOUD_FALLBACK:
-        raise RuntimeError(f"Hybrid local path failed and cloud fallback is disabled: {local_error_status}. {local_error_raw}")
+        raise local_error
 
-    result, status, raw, retries = call_configured_cloud_fallback(
-        image_path=path,
-        base_folder=base_folder,
-        gps_lat=gps_lat,
-        gps_lon=gps_lon,
-        date_str=date_str,
-        agency_style=agency_style,
-        agency_routing_thresholds=thresholds,
-        log_func=log,
-    )
+    try:
+        result, status, raw, retries = call_configured_cloud_fallback(
+            image_path=path,
+            base_folder=base_folder,
+            gps_lat=gps_lat,
+            gps_lon=gps_lon,
+            date_str=date_str,
+            agency_style=agency_style,
+            agency_routing_thresholds=thresholds,
+            log_func=log,
+        )
+    except Exception as exc:
+        raise local_error from exc
     if status.startswith("ok_") and result is not None:
         if retries:
             log(f"Cloud fallback JSON retries used: {retries}")
-        return _to_api_response(result, date_str, status, logs)
-    raise RuntimeError(f"Metadata generation failed: {status}. {raw}")
+        return _to_api_response(result, date_str, status, logs[-4:])
+    # Report the local failure type; the cloud failure stays in the traceback.
+    raise local_error from RuntimeError(f"Cloud fallback failed: {status}. {raw}")
 
 
-def _to_api_response(result: "MetadataResult", date_str: str, status: str, logs: list[str]) -> dict:
+def _require_readable_preview(image_path: Path) -> None:
+    try:
+        with Image.open(image_path) as image:
+            image.load()
+    except Exception as exc:
+        raise UnreadablePreviewError("The exported preview can't be read.") from exc
+
+
+def _to_api_response(result: "MetadataResult", date_str: str, status: str, notes: list[str]) -> dict:
     description = _build_final_description(result, date_str)
     selected_agency = normalize_selected_agency(result.selected_agency)
     agency_instruction = f"agency:{selected_agency}"
@@ -141,7 +173,7 @@ def _to_api_response(result: "MetadataResult", date_str: str, status: str, logs:
         "agency_instruction": agency_instruction,
         "editorial": bool(result.editorial),
         "commercial": not bool(result.editorial),
-        "reason": f"{status}; {' | '.join(logs[-4:])}"[:500],
+        "reason": f"{status}; {' | '.join(notes)}"[:500],
     }
 
 
@@ -279,17 +311,25 @@ def _extract_xmp_date_created(image_path: Path) -> str:
     return ""
 
 
-def create_lm_studio_client(base_url: str):
+def create_lm_studio_client(base_url: str, timeout_seconds: float):
     from openai import OpenAI
 
     api_key = str(setting("models.lm_studio_api_key", "lm-studio", "LM_STUDIO_API_KEY")).strip() or "lm-studio"
-    return OpenAI(base_url=normalize_lm_studio_base_url(base_url), api_key=api_key)
+    try:
+        return OpenAI(
+            base_url=normalize_lm_studio_base_url(base_url),
+            api_key=api_key,
+            timeout=httpx.Timeout(timeout_seconds, connect=CONNECT_TIMEOUT_SECONDS),
+            max_retries=0,
+        )
+    except httpx.InvalidURL as exc:
+        raise ModelConfigurationError(f"Invalid LM Studio base URL: {exc}") from exc
 
 
 def normalize_lm_studio_base_url(base_url: str) -> str:
     value = (base_url or DEFAULT_LM_STUDIO_BASE_URL).strip().rstrip("/")
     if not value:
-        raise RuntimeError("LM Studio base URL is empty.")
+        raise ModelConfigurationError("LM Studio base URL is empty.")
     if not value.endswith("/v1"):
         value = f"{value}/v1"
     return value
@@ -648,35 +688,49 @@ Return only valid JSON with this exact schema:
 """.strip()
 
 
-def read_hybrid_metadata_temperature() -> float:
-    raw = setting(
-        "models.hybrid_metadata_temperature",
-        DEFAULT_HYBRID_METADATA_TEMPERATURE,
-    )
-    if isinstance(raw, bool):
-        raise MetadataConfigurationError(
-            f"Invalid models.hybrid_metadata_temperature value {raw!r}: expected a number."
-        )
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        raise MetadataConfigurationError(
-            f"Invalid models.hybrid_metadata_temperature value {raw!r}: expected a number."
-        ) from None
-    if not math.isfinite(value):
-        raise MetadataConfigurationError(
-            f"Invalid models.hybrid_metadata_temperature value {raw!r}: expected a finite number."
-        )
-    return value
+def _local_metadata_response_format() -> dict:
+    text = {"type": "string"}
+    properties = {
+        "title": text,
+        "description": text,
+        "keywords": {"type": "array", "items": text},
+        "editorial": {"type": "boolean"},
+        "city": text,
+        "country": text,
+        "selected_agency": {"type": "string", "enum": ["getty", "adobe_shutterstock"]},
+    }
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "photo_metadata",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": properties,
+                "required": list(properties),
+                "additionalProperties": False,
+            },
+        },
+    }
 
 
-def call_hybrid_local_lm_for_metadata(client, metadata_model: str, image_path: Path, base_folder: Path, gps_lat: float, gps_lon: float, date_str: str, agency_style: str, agency_routing_thresholds=None, log_func=None):
-    metadata_model = (metadata_model or "").strip()
-    if not metadata_model:
-        return None, "hybrid_local_metadata_model_missing", "Hybrid Local LM metadata model id is empty."
-    temperature = read_hybrid_metadata_temperature()
+def _parse_local_metadata(data: dict) -> "MetadataResult":
+    """Validate a local reply; the schema alone isn't relied on."""
+    result = MetadataResult.from_model_data(data)
+    for key in ("title", "description"):
+        if not isinstance(data[key], str) or not getattr(result, key):
+            raise ValueError(f"'{key}' must be a non-blank string")
+    if not result.keywords:
+        raise ValueError("'keywords' must contain at least one non-blank keyword")
+    if data.get("selected_agency") not in VALID_SELECTED_AGENCIES:
+        raise ValueError("'selected_agency' must be 'getty' or 'adobe_shutterstock'")
+    return result
+
+
+def call_hybrid_local_lm_for_metadata(client, metadata_model: str, image_path: Path, base_folder: Path, gps_lat: float, gps_lon: float, date_str: str, agency_style: str, agency_routing_thresholds=None, log_func=None, diagnostics: FailureCallback | None = None) -> tuple["MetadataResult", str | None]:
+    """Return the validated metadata and the model name the server reported."""
     if log_func:
-        log_func(f"Hybrid Local LM ({metadata_model}): preparing image.")
+        log_func("Hybrid Local LM: preparing image.")
     resized_path = create_resized_jpeg(image_path, base_folder)
     b64 = encode_image_to_base64(resized_path)
     gps_str = format_gps_for_prompt(gps_lat, gps_lon)
@@ -685,29 +739,28 @@ def call_hybrid_local_lm_for_metadata(client, metadata_model: str, image_path: P
     system_text = build_hybrid_local_llm_system_prompt(agency_style, agency_routing_thresholds)
     user_text = _build_hybrid_single_call_prompt(gps_str, date_str, geocoder_result, wikipedia_candidates)
 
-    try:
-        response = client.chat.completions.create(
-            model=metadata_model,
-            messages=[
-                {"role": "system", "content": system_text},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                        {"type": "text", "text": user_text},
-                    ],
-                },
-            ],
-            temperature=temperature,
-        )
-        raw = _chat_response_text(response)
-        if not raw:
-            return None, "hybrid_local_metadata_empty_response", _chat_response_debug_text(response)
-        data, cleaned_raw = _extract_local_json_from_text(raw)
-        result = MetadataResult.from_model_data(data)
-        return result, "ok_hybrid_local_lm", cleaned_raw
-    except Exception as exc:
-        return None, f"hybrid_local_metadata_error_{type(exc).__name__}", str(exc)
+    reported: list[str | None] = []
+    result = call_structured_completion(
+        client=client,
+        model=metadata_model,
+        messages=[
+            {"role": "system", "content": system_text},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                    {"type": "text", "text": user_text},
+                ],
+            },
+        ],
+        response_format=_local_metadata_response_format(),
+        parser=_parse_local_metadata,
+        task="metadata",
+        max_attempts=METADATA_MAX_ATTEMPTS,
+        on_failure=diagnostics,
+        on_model=reported.append,
+    )
+    return result, reported[0]
 
 
 def call_configured_cloud_fallback(image_path: Path, base_folder: Path, gps_lat: float, gps_lon: float, date_str: str, agency_style: str, agency_routing_thresholds=None, log_func=None):
@@ -957,54 +1010,6 @@ def _extract_cloud_json_from_text(raw):
     if end != -1:
         content = content[: end + 1]
     return json.loads(content), content
-
-
-def _extract_local_json_from_text(raw):
-    text = _clean_model_text(raw)
-    start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end == -1 or end < start:
-        raise ValueError("No JSON object found")
-    content = text[start : end + 1]
-    return json.loads(content), content
-
-
-def _chat_response_text(response) -> str:
-    choice = response.choices[0]
-    message = choice.message
-    for key in ("content", "reasoning_content", "reasoning", "text"):
-        value = getattr(message, key, None)
-        text = _stringify_message_content(value).strip()
-        if text:
-            return text
-    return ""
-
-
-def _stringify_message_content(content) -> str:
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for item in content:
-            if isinstance(item, str):
-                parts.append(item)
-            elif isinstance(item, dict):
-                value = item.get("text") or item.get("content")
-                if value is not None:
-                    parts.append(str(value))
-        return "\n".join(parts)
-    return str(content)
-
-
-def _chat_response_debug_text(response) -> str:
-    try:
-        choice = response.choices[0]
-        message = choice.message
-        return json.dumps({"empty_response": True, "finish_reason": getattr(choice, "finish_reason", None), "message": str(message)}, ensure_ascii=False)
-    except Exception as exc:
-        return json.dumps({"empty_response": True, "debug_error": str(exc)}, ensure_ascii=False)
 
 
 ASCII_TEXT_REPLACEMENTS = {

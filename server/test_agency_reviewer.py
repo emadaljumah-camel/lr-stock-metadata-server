@@ -5,9 +5,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from . import config
 from .agency_reviewer import (
     AGENCY_REVIEW_SCHEMA_VERSION,
-    AgencyReviewConfigurationError,
     AgencyDedupDecision,
     AgencyReviewDecision,
     _call_review_model,
@@ -37,6 +37,27 @@ from .structured_model import (
 )
 
 
+# Replace whatever server/config.yaml holds, so these tests don't depend on it.
+TEST_CONFIG = {
+    "metadata": {
+        "agency_review": {
+            "model": "test-model",
+            # Same value as config.example.yaml; the built-in default is 65.
+            "commercial_recovery": {"preliminary_getty_score": 60},
+        }
+    }
+}
+_CONFIG_PATCH = patch.object(config, "CONFIG", TEST_CONFIG)
+
+
+def setUpModule() -> None:
+    _CONFIG_PATCH.start()
+
+
+def tearDownModule() -> None:
+    _CONFIG_PATCH.stop()
+
+
 def result(photo_id: str, instruction: str, *, editorial: bool = True) -> JobPhotoResult:
     return JobPhotoResult(
         photo_id=photo_id,
@@ -51,7 +72,7 @@ def result(photo_id: str, instruction: str, *, editorial: bool = True) -> JobPho
 
 
 class AgencyReviewerTests(unittest.TestCase):
-    def test_normal_review_retries_with_schema_and_expands_truncated_output(self) -> None:
+    def test_normal_review_retries_truncated_output_with_schema(self) -> None:
         client = MagicMock()
         malformed = SimpleNamespace(
             choices=[
@@ -96,15 +117,13 @@ class AgencyReviewerTests(unittest.TestCase):
                 thresholds={},
                 minimum_technical_score=75,
                 minimum_getty_score=73,
-                retry_max_tokens=8000,
             )
 
         self.assertEqual(decisions[0].photo_id, "photo-a")
         self.assertEqual(client.chat.completions.create.call_count, 2)
         calls = client.chat.completions.create.call_args_list
-        self.assertEqual(calls[0].kwargs["max_tokens"], 4000)
-        self.assertEqual(calls[1].kwargs["max_tokens"], 8000)
-        self.assertEqual(calls[1].kwargs["temperature"], 0.0)
+        for call in calls:
+            self.assertEqual(sorted(call.kwargs), ["messages", "model", "response_format"])
         schema = calls[0].kwargs["response_format"]["json_schema"]
         self.assertTrue(schema["strict"])
         usage = schema["schema"]["properties"]["decisions"]["items"][
@@ -167,7 +186,6 @@ class AgencyReviewerTests(unittest.TestCase):
             "minimum_technical_score": 75,
             "minimum_getty_score": 73,
             "max_attempts": 3,
-            "retry_max_tokens": 8000,
             "save_child": save_child,
             "diagnostics": None,
         }
@@ -411,7 +429,7 @@ class AgencyReviewerTests(unittest.TestCase):
         self.assertFalse(by_id["photo-c"].keep_getty)
         self.assertEqual(by_id["photo-a"].duplicate_of, "photo-b")
 
-    def _dedup_request_capture_setup(self, base_url: str):
+    def _dedup_request_capture_setup(self):
         candidates = [
             result("photo-a", "agency:getty_editorial"),
             result("photo-b", "agency:getty_editorial"),
@@ -423,7 +441,6 @@ class AgencyReviewerTests(unittest.TestCase):
             for item in candidates
         }
         client = MagicMock()
-        client.base_url = base_url
         truncated = SimpleNamespace(
             choices=[
                 SimpleNamespace(
@@ -443,26 +460,8 @@ class AgencyReviewerTests(unittest.TestCase):
         client.chat.completions.create.side_effect = [truncated, valid]
         return candidates, provisional, client
 
-    def _run_dedup_with_capture(
-        self,
-        candidates,
-        provisional,
-        client,
-        failures,
-        temperature=None,
-        retry_temperature=None,
-    ):
-        def stub_setting(path, default=None, *env):
-            if path == "models.lm_studio_base_url":
-                return "http://localhost:1234/v1"
-            if temperature is not None and path == "metadata.agency_review.temperature":
-                return temperature
-            if retry_temperature is not None and path == "metadata.agency_review.retry_temperature":
-                return retry_temperature
-            return default
-
+    def _run_dedup_with_capture(self, candidates, provisional, client, failures):
         with (
-            patch("server.agency_reviewer.setting", side_effect=stub_setting),
             patch(
                 "server.agency_reviewer._create_global_contact_sheets",
                 return_value=[Path("sheet-1.jpg")],
@@ -482,14 +481,11 @@ class AgencyReviewerTests(unittest.TestCase):
                 provisional_decisions=provisional,
                 preferred_per_sequence=1,
                 maximum_per_sequence=2,
-                retry_max_tokens=12000,
                 diagnostics=failures.append,
             )
 
-    def test_local_lm_studio_dedup_omits_max_tokens_on_first_attempt_and_retry(self) -> None:
-        candidates, provisional, client = self._dedup_request_capture_setup(
-            "http://localhost:1234/v1"
-        )
+    def test_dedup_omits_temperature_and_max_tokens_on_attempt_and_retry(self) -> None:
+        candidates, provisional, client = self._dedup_request_capture_setup()
         failures: list[dict] = []
         decisions = self._run_dedup_with_capture(
             candidates, provisional, client, failures
@@ -501,14 +497,13 @@ class AgencyReviewerTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         for call in calls:
             self.assertNotIn("max_tokens", call.kwargs)
+            self.assertNotIn("temperature", call.kwargs)
         self.assertEqual(
             calls[0].kwargs["response_format"], calls[1].kwargs["response_format"]
         )
         schema = calls[0].kwargs["response_format"]["json_schema"]
         self.assertEqual(schema["name"], "agency_duplicate_groups")
         self.assertTrue(schema["strict"])
-        self.assertEqual(calls[0].kwargs["temperature"], 0.1)
-        self.assertEqual(calls[1].kwargs["temperature"], 0.0)
         self.assertEqual(
             len(calls[1].kwargs["messages"]), len(calls[0].kwargs["messages"]) + 1
         )
@@ -516,48 +511,7 @@ class AgencyReviewerTests(unittest.TestCase):
         self.assertIsNone(failures[0]["max_tokens"])
         self.assertEqual(failures[0]["finish_reason"], "length")
 
-    def test_other_provider_dedup_keeps_token_budget_and_escalation(self) -> None:
-        candidates, provisional, client = self._dedup_request_capture_setup(
-            "https://hosted-provider.example/v1"
-        )
-        failures: list[dict] = []
-        decisions = self._run_dedup_with_capture(
-            candidates, provisional, client, failures
-        )
-
-        self.assertEqual([d.photo_id for d in decisions], ["photo-a", "photo-b"])
-        calls = client.chat.completions.create.call_args_list
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0].kwargs["max_tokens"], 8000)
-        self.assertEqual(calls[1].kwargs["max_tokens"], 12000)
-        self.assertEqual(calls[0].kwargs["temperature"], 0.1)
-        self.assertEqual(calls[1].kwargs["temperature"], 0.0)
-        self.assertEqual(len(failures), 1)
-        self.assertEqual(failures[0]["max_tokens"], 8000)
-
-    def test_local_dedup_uses_configured_temperatures(self) -> None:
-        candidates, provisional, client = self._dedup_request_capture_setup(
-            "http://localhost:1234/v1"
-        )
-        failures: list[dict] = []
-        decisions = self._run_dedup_with_capture(
-            candidates,
-            provisional,
-            client,
-            failures,
-            temperature=0.3,
-            retry_temperature=0.05,
-        )
-
-        self.assertEqual([d.photo_id for d in decisions], ["photo-a", "photo-b"])
-        calls = client.chat.completions.create.call_args_list
-        self.assertEqual(len(calls), 2)
-        for call in calls:
-            self.assertNotIn("max_tokens", call.kwargs)
-        self.assertEqual(calls[0].kwargs["temperature"], 0.3)
-        self.assertEqual(calls[1].kwargs["temperature"], 0.05)
-
-    def test_local_duplicate_confirmation_omits_cap_and_uses_configured_temperature(self) -> None:
+    def test_duplicate_confirmation_omits_temperature_and_cap(self) -> None:
         group = [
             result("photo-a", "agency:getty_editorial"),
             result("photo-b", "agency:getty_editorial"),
@@ -569,7 +523,6 @@ class AgencyReviewerTests(unittest.TestCase):
             for item in group
         }
         client = MagicMock()
-        client.base_url = "http://localhost:1234/v1"
         response = SimpleNamespace(
             choices=[
                 SimpleNamespace(
@@ -588,16 +541,6 @@ class AgencyReviewerTests(unittest.TestCase):
 
         with (
             patch(
-                "server.agency_reviewer.setting",
-                side_effect=lambda path, default=None, *env: (
-                    "http://localhost:1234/v1"
-                    if path == "models.lm_studio_base_url"
-                    else 0.3
-                    if path == "metadata.agency_review.temperature"
-                    else default
-                ),
-            ),
-            patch(
                 "server.agency_reviewer.create_resized_jpeg",
                 return_value=Path("resized.jpg"),
             ),
@@ -613,42 +556,22 @@ class AgencyReviewerTests(unittest.TestCase):
                 preview_paths={item.photo_id: Path("unused.jpg") for item in group},
                 provisional_decisions=provisional,
                 maximum_per_sequence=2,
-                retry_max_tokens=8000,
             )
 
         self.assertTrue(same_sequence)
         self.assertEqual(keep_ids, ["photo-b"])
         call = client.chat.completions.create.call_args
         self.assertNotIn("max_tokens", call.kwargs)
-        self.assertEqual(call.kwargs["temperature"], 0.3)
+        self.assertNotIn("temperature", call.kwargs)
         self.assertEqual(
             call.kwargs["response_format"]["json_schema"]["name"],
             "agency_duplicate_confirmation",
         )
 
-    def _run_local_review(
-        self,
-        client,
-        responses,
-        failures,
-        *,
-        temperature=None,
-        retry_temperature=None,
-    ):
-        client.base_url = "http://localhost:1234/v1"
+    def _run_local_review(self, client, responses, failures):
         client.chat.completions.create.side_effect = responses
 
-        def stub_setting(path, default=None, *env):
-            if path == "models.lm_studio_base_url":
-                return "http://localhost:1234/v1"
-            if temperature is not None and path == "metadata.agency_review.temperature":
-                return temperature
-            if retry_temperature is not None and path == "metadata.agency_review.retry_temperature":
-                return retry_temperature
-            return default
-
         with (
-            patch("server.agency_reviewer.setting", side_effect=stub_setting),
             patch(
                 "server.agency_reviewer.create_resized_jpeg",
                 return_value=Path("resized.jpg"),
@@ -666,7 +589,6 @@ class AgencyReviewerTests(unittest.TestCase):
                 thresholds={},
                 minimum_technical_score=75,
                 minimum_getty_score=73,
-                retry_max_tokens=8000,
                 diagnostics=failures.append,
             )
 
@@ -699,15 +621,13 @@ class AgencyReviewerTests(unittest.TestCase):
             ]
         )
 
-    def test_local_review_retry_omits_cap_and_uses_configured_temperatures(self) -> None:
+    def test_review_retry_omits_temperature_and_cap(self) -> None:
         client = MagicMock()
         failures: list[dict] = []
         decisions = self._run_local_review(
             client,
             [self._truncated_review_response(), self._valid_review_response()],
             failures,
-            temperature=0.3,
-            retry_temperature=0.05,
         )
 
         self.assertEqual(decisions[0].photo_id, "photo-a")
@@ -715,8 +635,7 @@ class AgencyReviewerTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         for call in calls:
             self.assertNotIn("max_tokens", call.kwargs)
-        self.assertEqual(calls[0].kwargs["temperature"], 0.3)
-        self.assertEqual(calls[1].kwargs["temperature"], 0.05)
+            self.assertNotIn("temperature", call.kwargs)
         self.assertEqual(
             len(calls[1].kwargs["messages"]), len(calls[0].kwargs["messages"]) + 1
         )
@@ -724,80 +643,8 @@ class AgencyReviewerTests(unittest.TestCase):
         self.assertIsNone(failures[0]["max_tokens"])
         self.assertEqual(failures[0]["finish_reason"], "length")
 
-    def test_local_agency_temperature_falls_back_when_keys_absent(self) -> None:
+    def test_commercial_recovery_omits_temperature_and_cap(self) -> None:
         client = MagicMock()
-        failures: list[dict] = []
-        decisions = self._run_local_review(
-            client, [self._valid_review_response()], failures
-        )
-
-        self.assertEqual(decisions[0].photo_id, "photo-a")
-        call = client.chat.completions.create.call_args
-        self.assertEqual(call.kwargs["temperature"], 0.1)
-        self.assertNotIn("max_tokens", call.kwargs)
-
-    def test_local_agency_explicit_zero_temperatures_are_preserved(self) -> None:
-        client = MagicMock()
-        failures: list[dict] = []
-        decisions = self._run_local_review(
-            client,
-            [self._truncated_review_response(), self._valid_review_response()],
-            failures,
-            temperature=0.0,
-            retry_temperature=0.0,
-        )
-
-        self.assertEqual(decisions[0].photo_id, "photo-a")
-        calls = client.chat.completions.create.call_args_list
-        self.assertEqual(len(calls), 2)
-        for call in calls:
-            self.assertEqual(call.kwargs["temperature"], 0.0)
-            self.assertNotIn("max_tokens", call.kwargs)
-
-    def test_malformed_local_agency_temperatures_raise_without_request(self) -> None:
-        for key, malformed in (
-            ("metadata.agency_review.temperature", "warm"),
-            ("metadata.agency_review.retry_temperature", True),
-        ):
-            with self.subTest(key=key):
-                client = MagicMock()
-                client.base_url = "http://localhost:1234/v1"
-
-                def stub_setting(path, default=None, *env, _key=key, _value=malformed):
-                    if path == "models.lm_studio_base_url":
-                        return "http://localhost:1234/v1"
-                    if path == _key:
-                        return _value
-                    return default
-
-                with (
-                    patch("server.agency_reviewer.setting", side_effect=stub_setting),
-                    patch(
-                        "server.agency_reviewer.create_resized_jpeg",
-                        return_value=Path("resized.jpg"),
-                    ),
-                    patch(
-                        "server.agency_reviewer.encode_image_to_base64",
-                        return_value="encoded",
-                    ),
-                ):
-                    with self.assertRaises(AgencyReviewConfigurationError) as caught:
-                        _call_review_model(
-                            client=client,
-                            model="test-model",
-                            window=[result("photo-a", "agency:shutterstock_editorial")],
-                            preview_paths={"photo-a": Path("unused.jpg")},
-                            thresholds={},
-                            minimum_technical_score=75,
-                            minimum_getty_score=73,
-                            retry_max_tokens=8000,
-                        )
-                self.assertIn(key, str(caught.exception))
-                self.assertEqual(client.chat.completions.create.call_count, 0)
-
-    def test_local_commercial_recovery_omits_cap_and_uses_configured_temperature(self) -> None:
-        client = MagicMock()
-        client.base_url = "http://localhost:1234/v1"
         response = SimpleNamespace(
             choices=[
                 SimpleNamespace(
@@ -817,16 +664,6 @@ class AgencyReviewerTests(unittest.TestCase):
 
         with (
             patch(
-                "server.agency_reviewer.setting",
-                side_effect=lambda path, default=None, *env: (
-                    "http://localhost:1234/v1"
-                    if path == "models.lm_studio_base_url"
-                    else 0.3
-                    if path == "metadata.agency_review.temperature"
-                    else default
-                ),
-            ),
-            patch(
                 "server.agency_reviewer.create_resized_jpeg",
                 return_value=Path("resized.jpg"),
             ),
@@ -842,162 +679,14 @@ class AgencyReviewerTests(unittest.TestCase):
                 preview_paths={"photo-a": Path("unused.jpg")},
                 minimum_technical_score=82,
                 minimum_getty_score=75,
-                retry_max_tokens=8000,
             )
 
         self.assertEqual(decisions[0].photo_id, "photo-a")
         call = client.chat.completions.create.call_args
         self.assertNotIn("max_tokens", call.kwargs)
-        self.assertEqual(call.kwargs["temperature"], 0.3)
+        self.assertNotIn("temperature", call.kwargs)
 
-    def test_local_review_recognizes_sdk_canonicalized_endpoint(self) -> None:
-        from openai import OpenAI
-
-        client = OpenAI(
-            base_url="http://LOCALHOST:1234/v1",
-            api_key="unit-test",
-            timeout=1.0,
-        )
-        self.assertEqual(str(client.base_url), "http://localhost:1234/v1/")
-        client.chat.completions.create = MagicMock(
-            side_effect=[self._valid_review_response()]
-        )
-
-        def stub_setting(path, default=None, *env):
-            if path == "models.lm_studio_base_url":
-                return "http://LOCALHOST:1234/v1"
-            if path == "metadata.agency_review.temperature":
-                return 0.3
-            return default
-
-        try:
-            with (
-                patch("server.agency_reviewer.setting", side_effect=stub_setting),
-                patch(
-                    "server.agency_reviewer.create_resized_jpeg",
-                    return_value=Path("resized.jpg"),
-                ),
-                patch(
-                    "server.agency_reviewer.encode_image_to_base64",
-                    return_value="encoded",
-                ),
-            ):
-                decisions = _call_review_model(
-                    client=client,
-                    model="test-model",
-                    window=[result("photo-a", "agency:shutterstock_editorial")],
-                    preview_paths={"photo-a": Path("unused.jpg")},
-                    thresholds={},
-                    minimum_technical_score=75,
-                    minimum_getty_score=73,
-                    retry_max_tokens=8000,
-                )
-        finally:
-            client.close()
-
-        self.assertEqual(decisions[0].photo_id, "photo-a")
-        call = client.chat.completions.create.call_args
-        self.assertNotIn("max_tokens", call.kwargs)
-        self.assertEqual(call.kwargs["temperature"], 0.3)
-
-    def test_local_review_recognizes_sdk_default_port_endpoints(self) -> None:
-        from openai import OpenAI
-
-        for configured, expected_client_url in (
-            ("http://LOCALHOST:80/v1", "http://localhost/v1/"),
-            ("https://LOCALHOST:443/v1", "https://localhost/v1/"),
-        ):
-            with self.subTest(configured=configured):
-                client = OpenAI(
-                    base_url=configured,
-                    api_key="unit-test",
-                    timeout=1.0,
-                )
-                self.assertEqual(str(client.base_url), expected_client_url)
-                client.chat.completions.create = MagicMock(
-                    side_effect=[self._valid_review_response()]
-                )
-
-                def stub_setting(path, default=None, *env, _configured=configured):
-                    if path == "models.lm_studio_base_url":
-                        return _configured
-                    if path == "metadata.agency_review.temperature":
-                        return 0.3
-                    return default
-
-                try:
-                    with (
-                        patch(
-                            "server.agency_reviewer.setting",
-                            side_effect=stub_setting,
-                        ),
-                        patch(
-                            "server.agency_reviewer.create_resized_jpeg",
-                            return_value=Path("resized.jpg"),
-                        ),
-                        patch(
-                            "server.agency_reviewer.encode_image_to_base64",
-                            return_value="encoded",
-                        ),
-                    ):
-                        decisions = _call_review_model(
-                            client=client,
-                            model="test-model",
-                            window=[
-                                result("photo-a", "agency:shutterstock_editorial")
-                            ],
-                            preview_paths={"photo-a": Path("unused.jpg")},
-                            thresholds={},
-                            minimum_technical_score=75,
-                            minimum_getty_score=73,
-                            retry_max_tokens=8000,
-                        )
-                finally:
-                    client.close()
-
-                self.assertEqual(decisions[0].photo_id, "photo-a")
-                call = client.chat.completions.create.call_args
-                self.assertNotIn("max_tokens", call.kwargs)
-                self.assertEqual(call.kwargs["temperature"], 0.3)
-
-    def test_different_local_endpoint_keeps_nonlocal_cap(self) -> None:
-        client = MagicMock()
-        client.base_url = "http://localhost:1235/v1/"
-        client.chat.completions.create.side_effect = [self._valid_review_response()]
-
-        def stub_setting(path, default=None, *env):
-            if path == "models.lm_studio_base_url":
-                return "http://localhost:1234/v1"
-            return default
-
-        with (
-            patch("server.agency_reviewer.setting", side_effect=stub_setting),
-            patch(
-                "server.agency_reviewer.create_resized_jpeg",
-                return_value=Path("resized.jpg"),
-            ),
-            patch(
-                "server.agency_reviewer.encode_image_to_base64",
-                return_value="encoded",
-            ),
-        ):
-            decisions = _call_review_model(
-                client=client,
-                model="test-model",
-                window=[result("photo-a", "agency:shutterstock_editorial")],
-                preview_paths={"photo-a": Path("unused.jpg")},
-                thresholds={},
-                minimum_technical_score=75,
-                minimum_getty_score=73,
-                retry_max_tokens=8000,
-            )
-
-        self.assertEqual(decisions[0].photo_id, "photo-a")
-        call = client.chat.completions.create.call_args
-        self.assertEqual(call.kwargs["max_tokens"], 4000)
-        self.assertEqual(call.kwargs["temperature"], 0.1)
-
-    def test_server_managed_budget_keeps_retry_count_and_reports_absent_cap(self) -> None:
+    def test_truncated_replies_keep_retry_count_and_report_absent_cap(self) -> None:
         client = MagicMock()
         truncated = SimpleNamespace(
             choices=[
@@ -1019,9 +708,6 @@ class AgencyReviewerTests(unittest.TestCase):
                 parser=lambda data: data,
                 task="agency_finalist/global",
                 max_attempts=3,
-                max_tokens=8000,
-                retry_max_tokens=12000,
-                omit_max_tokens=True,
                 on_failure=failures.append,
             )
 

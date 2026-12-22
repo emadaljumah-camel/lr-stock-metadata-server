@@ -247,7 +247,7 @@ LrTasks.startAsyncTask(function()
     local manifest = {
         schema_version = 1,
         client_job_id = clientJobId,
-        plugin_version = "1.2.0",
+        plugin_version = "1.3.0",
         catalog_path = tostring(catalog:getPath() or ""),
         endpoint_url = settings.serverUrl,
         overwrite = overwrite,

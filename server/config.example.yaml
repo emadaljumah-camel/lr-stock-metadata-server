@@ -8,9 +8,11 @@ models:
   lm_studio_base_url: "http://localhost:1234/v1"
   lm_studio_api_key: "lm-studio"
 
-  # Optional. Sampling temperature for the local per-photo metadata request.
-  # Falls back to 0.2 when this key is absent or empty.
-  # hybrid_metadata_temperature: 1.0
+  # Seconds to wait for one per-photo metadata reply. A positive number;
+  # 180 when absent or empty. A timed-out request isn't retried.
+  request_timeout_seconds: 180
+
+  # Temperature and output limits aren't sent. Set them in LM Studio.
 
   # Put the exact model id/name shown by LM Studio here.
   # Example: "qwen2.5-vl-7b-instruct"
@@ -36,16 +38,11 @@ metadata:
     enabled: true
     batch_size: 10
     batch_overlap: 2
+    # Attempts for an invalid reply. Timeouts and connection errors aren't retried.
     model_max_attempts: 3
-    # Retained for non-local/cloud agency calls and shared-helper retry escalation.
-    # Local LM Studio agency calls omit the request-level output cap.
-    model_retry_max_tokens: 8000
-    # Optional. Initial temperature for local LM Studio agency-review calls.
-    # Falls back to 0.1 when omitted or empty.
-    # temperature: 0.1
-    # Optional. Temperature for local LM Studio agency-review retries.
-    # Falls back to 0.0 when omitted or empty.
-    # retry_temperature: 0.0
+    # Seconds to wait for each agency-review reply. A positive number; 900 when
+    # absent or empty.
+    request_timeout_seconds: 900
     minimum_technical_score: 75
     minimum_getty_score: 73
     preferred_getty_per_sequence: 1
