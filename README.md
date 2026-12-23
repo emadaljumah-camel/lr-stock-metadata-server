@@ -316,6 +316,12 @@ error and can't offer **Clear Job**.
 
 ## Updating an installation
 
+Server version 1.7.0 gives the model better [landmark names](server/README.md#landmark-names):
+besides the nearest places, the best-known visible ones. Wikipedia now receives
+the position rounded to about 100 m, and each job also stores the lists sent.
+No configuration change is needed; `geocoding.wikipedia_known_limit: 0` sends
+the nearest places only. The plug-in is unchanged.
+
 Server version 1.6.0 and plug-in version 1.5.0 no longer delete jobs by
 themselves. `server.job_retention_days` no longer does anything and can be
 removed from your configuration. See [old job removal](#old-job-removal).

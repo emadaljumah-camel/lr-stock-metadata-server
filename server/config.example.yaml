@@ -82,3 +82,6 @@ geocoding:
   wikipedia_geosearch_url: "https://en.wikipedia.org/w/api.php"
   wikipedia_radius_meters: 10000
   wikipedia_limit: 10
+  # Besides the nearest places, the best-known visible places within the radius
+  # (longest article first). 0 to 50; 30 when absent. 0 sends the nearest only.
+  wikipedia_known_limit: 30

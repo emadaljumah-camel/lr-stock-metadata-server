@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import http.client
 import json
+import logging
 import os
 import re
 import time
@@ -10,10 +11,13 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Iterator, TypeVar
 
 import httpx
 from PIL import Image
@@ -48,8 +52,56 @@ METADATA_MAX_ATTEMPTS = 3
 LOOKUP_MAX_ATTEMPTS = 2
 LOOKUP_RETRY_DELAY_SECONDS = 2.0
 LOOKUP_TIMEOUT_SECONDS = 8
+# Wikipedia's one large request: a longer wait, and a wait when it asks for one.
+WIKIPEDIA_TIMEOUT_SECONDS = 20
+WIKIPEDIA_MAX_ATTEMPTS = 3
+WIKIPEDIA_ARTICLE_LIMIT = 500
+RETRY_AFTER_DEFAULT_SECONDS = 5.0
+RETRY_AFTER_MAX_SECONDS = 30.0
+WIKIPEDIA_TEXT_LIMIT = 120
+
+# Word lists that decide whether a Wikipedia article is about something that can
+# be seen in a photo, for the best-known list. Only the start of the short
+# description is read, up to the first word in DESCRIPTION_BREAKS.
+VISIBLE_WORDS = frozenset(
+    """
+    amphitheatre aqueduct aquarium arch arena basilica bay bazaar beach boulevard
+    bridge building canal canyon casino castle cathedral cave cemetery chapel church
+    citadel cliff dam fort fortification fortress forest fountain gallery garden gate
+    glacier gorge harbor harbour hill hotel island lake library lighthouse mansion
+    marina market mausoleum memorial monastery monument mosque mountain museum
+    obelisk pagoda palace park peak pier plaza promenade pyramid river ruins
+    sculpture shrine skyscraper square stadium statue synagogue temple theater
+    theatre tomb tower valley villa volcano wall waterfall waterfront wheel zoo
+    """.split()
+)
+VISIBLE_PHRASES = ("old town", "old city", "historic centre", "historic center", "opera house", "arts centre", "arts center", "concert hall", "archaeological site")
+HIDDEN_WORDS = frozenset(
+    """
+    academy attack band battle bombing club college company corporation demolished
+    festival institute league massacre metro organisation organization school siege
+    station subway team university
+    """.split()
+)
+DESCRIPTION_BREAKS = re.compile(r"\b(?:in|on|near|at|over|across|to|for|by|that|which)\b")
+# Wikipedia coordinate types: never a subject, or a natural feature without more words.
+HIDDEN_TYPES = frozenset({"adm1st", "adm2nd", "adm3rd", "airport", "country", "edu", "event", "railwaystation", "satellite"})
+NATURAL_TYPES = frozenset({"forest", "glacier", "isle", "mountain", "pass", "river", "waterbody"})
 
 _T = TypeVar("_T")
+
+LandmarkSink = Callable[[dict[str, list[str]]], None]
+_landmark_sink: ContextVar[LandmarkSink | None] = ContextVar("landmark_sink", default=None)
+
+
+@contextmanager
+def receive_landmark_lists(sink: LandmarkSink) -> Iterator[None]:
+    """Give `sink` the landmark lists of each prompt built inside this block."""
+    token = _landmark_sink.set(sink)
+    try:
+        yield
+    finally:
+        _landmark_sink.reset(token)
 
 
 class LocationLookupError(RuntimeError):
@@ -593,6 +645,8 @@ LOCATION RULES:
 - Use reverse geocode as the source of truth for country, city, and area.
 - You may use nearby candidates in the title, description, and keywords only if the candidate is clearly visible, obviously the place/landmark, or describes the broad visible setting.
 - If no candidate is visually supported, use only the reverse geocode location.
+- A candidate's distance and short description help to check whether it matches what is visible.
+- When several similar buildings could match, name none unless sure.
 - Do not invent city, country, area, landmark, or place names.
 - If reverse geocode is unavailable, keep location wording conservative and return empty city/country strings when uncertain.
 
@@ -654,7 +708,7 @@ IMPORTANT APP BEHAVIOR:
 """.strip()
 
 
-def _build_hybrid_single_call_prompt(gps_str: str, date_str: str, geocoder_result: dict, wikipedia_candidates: list[dict]) -> str:
+def _build_hybrid_single_call_prompt(gps_str: str, date_str: str, geocoder_result: dict, landmark_lists: dict[str, list[str]]) -> str:
     context = {
         "gps_coordinates_wgs84": gps_str,
         "capture_date": date_str or "",
@@ -674,7 +728,8 @@ def _build_hybrid_single_call_prompt(gps_str: str, date_str: str, geocoder_resul
             "nearest_well_known_location": geocoder_result.get("nearest_well_known_location", ""),
             "error": geocoder_result.get("error", ""),
         },
-        "nearby_candidates": wikipedia_candidates,
+        "nearby_candidates_nearest": landmark_lists["nearest"],
+        "nearby_candidates_best_known": landmark_lists["best_known"],
     }
     return f"""
 Generate polished stock-photo metadata from the image and supplied location context.
@@ -687,6 +742,9 @@ LOCATION RULES:
 - Use reverse geocode as the source of truth for country, city, and area.
 - You may use nearby candidates only if clearly visually supported.
 - If no candidate is visually supported, use only the reverse geocode location.
+- Each nearby candidate is written as: name | distance in km | short description.
+- A candidate's distance and short description help to check whether it matches what is visible.
+- When several similar buildings could match, name none unless sure.
 
 TASK:
 1. Describe only visible image content.
@@ -754,9 +812,13 @@ def call_hybrid_local_lm_for_metadata(client, metadata_model: str, image_path: P
     b64 = encode_image_to_base64(resized_path)
     gps_str = format_gps_for_prompt(gps_lat, gps_lon)
     geocoder_result = _reverse_geocode_gps(gps_lat, gps_lon, log_func=log_func)
-    wikipedia_candidates = _fetch_wikipedia_nearby_candidates(gps_lat, gps_lon, log_func=log_func)
+    articles = _fetch_wikipedia_nearby_candidates(gps_lat, gps_lon, log_func=log_func)
+    landmark_lists = _landmark_lists(articles)
     system_text = build_hybrid_local_llm_system_prompt(agency_style, agency_routing_thresholds)
-    user_text = _build_hybrid_single_call_prompt(gps_str, date_str, geocoder_result, wikipedia_candidates)
+    user_text = _build_hybrid_single_call_prompt(gps_str, date_str, geocoder_result, landmark_lists)
+    sink = _landmark_sink.get()
+    if sink:
+        sink(landmark_lists)
 
     reported: list[str | None] = []
     result = call_structured_completion(
@@ -883,25 +945,47 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-def _lookup_json(service: str, url: str, headers: dict, parse: Callable[[Any], _T], log_func=None) -> _T:
+def _retry_after_seconds(headers: Any) -> float:
+    """The wait a `Retry-After` header asks for: seconds or an HTTP date."""
+    value = str((headers.get("Retry-After") if headers else "") or "").strip()
+    if re.fullmatch(r"[0-9]+", value):
+        return float(value)
+    try:
+        until = parsedate_to_datetime(value)
+        return max(0.0, (until - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return RETRY_AFTER_DEFAULT_SECONDS
+
+
+def _lookup_json(service: str, url: str, headers: dict, parse: Callable[[Any], _T], log_func=None, timeout: float = LOOKUP_TIMEOUT_SECONDS, wait_when_throttled: bool = False) -> _T:
     """Return the parsed reply of a location service, or raise LocationLookupError.
 
-    `parse` raises for a reply that can't be used.
+    `parse` raises for a reply that can't be used. A failure is tried once more.
+    With `wait_when_throttled`, HTTP 429 is also tried again after the wait the
+    service asks for, up to WIKIPEDIA_MAX_ATTEMPTS requests in all.
     """
     try:
         request = urllib.request.Request(url, headers=headers)
     except ValueError:
         # The original message would repeat the URL.
         raise LocationLookupError(service, "invalid service address") from None
-    for attempt in range(1, LOOKUP_MAX_ATTEMPTS + 1):
+    max_attempts = WIKIPEDIA_MAX_ATTEMPTS if wait_when_throttled else LOOKUP_MAX_ATTEMPTS
+    failures = 0  # Failures other than a wait that was asked for.
+    for attempt in range(1, max_attempts + 1):
         retry = True
+        throttled = False
+        delay = LOOKUP_RETRY_DELAY_SECONDS
         try:
-            with urllib.request.urlopen(request, timeout=LOOKUP_TIMEOUT_SECONDS) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 body = response.read()
         except urllib.error.HTTPError as exc:
             exc.close()
             reason = f"HTTP {exc.code}"
             retry = exc.code >= 500
+            if exc.code == 429 and wait_when_throttled:
+                throttled = True
+                delay = _retry_after_seconds(exc.headers)
+                retry = delay <= RETRY_AFTER_MAX_SECONDS
         except (OSError, http.client.HTTPException) as exc:
             cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
             reason = "timed out" if isinstance(cause, TimeoutError) else "connection error"
@@ -912,9 +996,12 @@ def _lookup_json(service: str, url: str, headers: dict, parse: Callable[[Any], _
                 reason = "unusable reply"
         if log_func:
             log_func(f"{service} lookup attempt {attempt} failed: {reason}")
-        if not retry or attempt == LOOKUP_MAX_ATTEMPTS:
+        if not throttled:
+            failures += 1
+            retry = retry and failures < LOOKUP_MAX_ATTEMPTS
+        if not retry or attempt == max_attempts:
             break
-        time.sleep(LOOKUP_RETRY_DELAY_SECONDS)
+        time.sleep(delay)
     raise LocationLookupError(service, reason)
 
 
@@ -996,41 +1083,127 @@ def _reverse_geocode_gps(gps_lat: float, gps_lon: float, log_func=None) -> dict:
 
 
 def _fetch_wikipedia_nearby_candidates(gps_lat: float, gps_lon: float, log_func=None) -> list[dict]:
-    key = (round(float(gps_lat), 6), round(float(gps_lon), 6))
+    """All articles around the position, which is rounded to 3 decimals (about 100 m)."""
+    key = (round(float(gps_lat), 3), round(float(gps_lon), 3))
     if key in _wikipedia_geosearch_cache:
         return _wikipedia_geosearch_cache[key]
     if not WIKIPEDIA_GEOSEARCH_URL:
         _wikipedia_geosearch_cache[key] = []
         return []
     radius = max(10, min(_env_int("PHOTO_METADATA_WIKIPEDIA_RADIUS_METERS", 10000), 10000))
-    limit = max(1, min(_env_int("PHOTO_METADATA_WIKIPEDIA_LIMIT", 10), 50))
-    params = urllib.parse.urlencode({"action": "query", "list": "geosearch", "gscoord": f"{gps_lat:.6f}|{gps_lon:.6f}", "gsradius": str(radius), "gslimit": str(limit), "format": "json", "uselang": "en"})
+    position = f"{key[0]:.3f}|{key[1]:.3f}"
+    params = urllib.parse.urlencode(
+        {
+            "action": "query",
+            "generator": "geosearch",
+            "ggscoord": position,
+            "ggsradius": str(radius),
+            "ggslimit": str(WIKIPEDIA_ARTICLE_LIMIT),
+            "prop": "coordinates|description|info",
+            "coprop": "type",
+            "colimit": "max",
+            "codistancefrompoint": position,
+            "format": "json",
+            "formatversion": "2",
+            "uselang": "en",
+        }
+    )
 
     def parse(data: Any) -> list[dict]:
-        query = data.get("query") if isinstance(data, dict) and "error" not in data else None
-        found = query.get("geosearch") if isinstance(query, dict) else None
-        if not isinstance(found, list):
+        if not isinstance(data, dict) or "error" in data:
             raise ValueError("unusable Wikipedia reply")
-        candidates = []
-        seen = set()
-        for item in found:
-            title = normalize_english_ascii_text(item.get("title", ""))
-            if not title or title.lower() in seen:
-                continue
-            seen.add(title.lower())
-            dist = item.get("dist")
-            candidates.append({"name": title, "source": "wikipedia_geosearch", "distance_km": round(float(dist) / 1000, 3) if dist is not None else None, "pageid": item.get("pageid")})
-        return candidates
+        # An area without articles is answered without a "query" key.
+        if "query" not in data and data.get("batchcomplete") is True:
+            return []
+        query = data.get("query")
+        pages = query.get("pages") if isinstance(query, dict) else None
+        if not isinstance(pages, list):
+            raise ValueError("unusable Wikipedia reply")
+        if "continue" in data:
+            logging.getLogger(__name__).info("Wikipedia answered in parts; the first part is used")
+        return [article for article in map(_parse_article, pages) if article["name"]]
 
-    candidates = _lookup_json(
+    articles = _lookup_json(
         "Wikipedia",
         f"{WIKIPEDIA_GEOSEARCH_URL}?{params}",
         {"User-Agent": NOMINATIM_USER_AGENT, "Accept": "application/json"},
         parse,
         log_func,
+        timeout=WIKIPEDIA_TIMEOUT_SECONDS,
+        wait_when_throttled=True,
     )
-    _wikipedia_geosearch_cache[key] = candidates
-    return candidates
+    _wikipedia_geosearch_cache[key] = articles
+    return articles
+
+
+def _wikipedia_text(value: Any) -> str:
+    """One bounded line of plain text from Wikipedia; "|" separates the fields."""
+    return normalize_english_ascii_text(value).replace("|", "/")[:WIKIPEDIA_TEXT_LIMIT].strip()
+
+
+def _parse_article(item: Any) -> dict:
+    coordinates = item.get("coordinates") or []
+    if not isinstance(coordinates, list):
+        raise ValueError("unusable Wikipedia reply")
+    primary = coordinates[0] if coordinates else {}
+    distance = primary.get("dist")
+    return {
+        "name": _wikipedia_text(item.get("title", "")),
+        "description": _wikipedia_text(item.get("description", "")),
+        "type": str(primary.get("type") or "").strip().lower(),
+        "length": int(item.get("length") or 0),
+        "distance_km": float(distance) / 1000 if distance is not None else None,
+    }
+
+
+def _can_be_seen(article: dict) -> bool:
+    """Whether the article is about something a photo can show.
+
+    An article without a type and a description can't be judged and counts as not.
+    """
+    if article["type"] in HIDDEN_TYPES:
+        return False
+    subject = DESCRIPTION_BREAKS.split(article["description"].lower(), maxsplit=1)[0]
+    words = set()
+    for word in re.findall(r"[a-z]+", subject):
+        words.update((word, word.removesuffix("s"), word.removesuffix("es")))
+        if word.endswith("ies"):
+            words.add(f"{word[:-3]}y")
+    if words & HIDDEN_WORDS:
+        return False
+    if article["type"] in NATURAL_TYPES or words & VISIBLE_WORDS:
+        return True
+    return any(re.search(rf"\b{phrase}\b", subject) for phrase in VISIBLE_PHRASES)
+
+
+def _place_line(article: dict) -> str:
+    distance = article["distance_km"]
+    fields = [article["name"], "? km" if distance is None else f"{distance:.2f} km"]
+    if article["description"]:
+        fields.append(article["description"])
+    return " | ".join(fields)
+
+
+def _choose_places(articles: list[dict]) -> tuple[list[dict], list[dict]]:
+    """The nearest places, and the best-known visible places among the others."""
+    limit = max(1, min(_env_int("PHOTO_METADATA_WIKIPEDIA_LIMIT", 10), 50))
+    known_limit = max(0, min(int_setting("geocoding.wikipedia_known_limit", 30), 50))
+    unique: dict[str, dict] = {}
+    for article in sorted(articles, key=lambda a: (a["distance_km"] is None, a["distance_km"] or 0.0)):
+        unique.setdefault(article["name"].lower(), article)
+    places = list(unique.values())
+    # Longest article first; the stable sort leaves equal lengths nearest first.
+    known = sorted(filter(_can_be_seen, places[limit:]), key=lambda a: -a["length"])
+    return places[:limit], known[:known_limit]
+
+
+def _landmark_lists(articles: list[dict]) -> dict[str, list[str]]:
+    """The two lists as they are sent to the model."""
+    nearest, known = _choose_places(articles)
+    return {
+        "nearest": [_place_line(article) for article in nearest],
+        "best_known": [_place_line(article) for article in known],
+    }
 
 
 def _first_nonempty(mapping: dict, keys: list[str]) -> str:

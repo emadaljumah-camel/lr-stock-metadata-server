@@ -31,7 +31,10 @@ not invitations to fall back to the environment. Restart after edits.
 | Provider API keys | Keep YAML cloud keys blank and use `GEMINI_API_KEY` or `OPENAI_API_KEY` |
 | `metadata.agency_review` | Comparative sequence-review settings |
 | `metadata.agency_review.balance` | [Variety and balance limits](#variety-and-balance) at Getty |
-| `geocoding` | Nominatim reverse lookup and Wikipedia nearby lookup |
+| `geocoding` | Nominatim reverse lookup and Wikipedia [nearby lookup](#landmark-names) |
+| `geocoding.wikipedia_radius_meters` | 10000; 10 to 10000 |
+| `geocoding.wikipedia_limit` | 10 nearest places; 1 to 50 |
+| `geocoding.wikipedia_known_limit` | 30 best-known places besides the nearest; 0 to 50, 0 sends only the nearest |
 
 Both timeouts are YAML only and must be positive finite numbers; anything else
 is rejected before a request is sent. Connecting has a separate 5-second limit,
@@ -145,6 +148,27 @@ version starts again; finished photo metadata is kept.
 Nominatim and Wikipedia lookups can transmit GPS independently of cloud AI
 fallback. The pipeline is not offline merely because fallback is disabled.
 
+### Landmark names
+
+For each place the server sends Wikipedia one request: up to 500 articles
+around the position, **rounded to 3 decimals** (about 100 m), so photos taken
+close together share it. In dense cities 500 articles reach only a few
+kilometres. If Wikipedia answers in parts, only the first part is used. The
+address lookup at Nominatim keeps the exact position.
+
+The model gets two lists, each place with its name, distance and Wikipedia's
+short description:
+
+- the **nearest** places, unfiltered (`wikipedia_limit`);
+- the **best known** of the others (`wikipedia_known_limit`): places that can
+  be seen, longest article first.
+
+No name is listed twice. "Can be seen" is decided from the article's coordinate
+type and whole words at the start of its short description; the word lists are
+at the top of [photo_metadata_adapter.py](photo_metadata_adapter.py). An article
+with neither isn't a best-known place. The lists don't catch every landmark. The
+model is told to use a name only for a place that is clearly visible.
+
 ## API reference
 
 Declared route paths in [main.py](main.py):
@@ -179,7 +203,10 @@ requests to this service. Do not add the prefix to direct localhost calls.
 
 [JobStore](job_store.py) persists manifests, uploaded JPEGs, upload hashes,
 photo checkpoints, review checkpoints, model-failure diagnostics, status, and
-final results. Files use temporary writes and atomic replacement individually.
+final results. `landmarks.json` records, per photo ID, the two landmark lists
+sent to the model; a resumed photo replaces its entry, failing to write it
+doesn't fail the photo, no route returns it and it is deleted with the job.
+Files use temporary writes and atomic replacement individually.
 [JobRunner](job_runner.py) tracks active execution in process memory and resumes
 from persisted checkpoints after explicit requeueing. Startup marks previously
 running jobs interrupted.
@@ -193,8 +220,11 @@ running jobs interrupted.
 | Location lookup outcome (Nominatim or Wikipedia) | Behavior |
 |---|---|
 | Timeout, connection error, HTTP 5xx or unusable reply | One more attempt after 2 seconds, then the photo fails |
-| HTTP 4xx, including 429 | No retry; the photo fails |
+| HTTP 429 from Wikipedia | Waits as long as `Retry-After` asks (5 seconds if missing or unreadable), then tries again; at most 3 requests in all. A wait over 30 seconds fails the photo at once |
+| HTTP 429 from Nominatim, any other HTTP 4xx | No retry; the photo fails |
 | Valid reply without an address or nearby places | Processing continues |
+
+A request waits 8 seconds for Nominatim and 20 seconds for Wikipedia.
 
 Only successful lookups are remembered (in memory, until restart). A failed
 lookup sends no model or cloud request for that photo. The error names the

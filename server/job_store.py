@@ -202,6 +202,21 @@ class JobStore:
         with _STORE_LOCK:
             self._write_json(self.job_dir(job_id) / "agency_review.json", review)
 
+    def save_landmarks(
+        self, job_id: str, photo_id: str, lists: dict[str, list[str]]
+    ) -> None:
+        """Keep the landmark lists sent for each photo; not part of any result."""
+        with _STORE_LOCK:
+            path = self.job_dir(job_id) / "landmarks.json"
+            try:
+                payload = self._read_json(path) if path.is_file() else {}
+            except ValueError:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            payload[photo_id] = lists
+            self._write_json(path, payload)
+
     def save_model_failure(self, job_id: str, event: dict[str, Any]) -> None:
         with _STORE_LOCK:
             path = self.job_dir(job_id) / "model_failures.json"

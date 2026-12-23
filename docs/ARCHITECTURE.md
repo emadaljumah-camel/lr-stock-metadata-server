@@ -110,9 +110,13 @@ context: only photo IDs, filenames, and previews.
 Capture date is extracted for description context, so accurate EXIF matters.
 
 Nominatim reverse lookup and Wikipedia geosearch provide location candidates.
-A lookup that fails is retried once unless it is an HTTP 4xx, is never
-remembered, and then fails the photo before any model or cloud request. A valid
-reply without a location is not a failure.
+Wikipedia is asked once per position rounded to 3 decimals; the model gets the
+nearest places and the best-known visible ones, described in
+[landmark names](../server/README.md#landmark-names).
+A lookup that fails is retried once unless it is an HTTP 4xx (Wikipedia's 429 is
+waited out, up to 3 requests), is never remembered, and then fails the photo
+before any model or cloud request. A valid reply without a location is not a
+failure.
 These are external network calls independent of optional cloud AI fallback.
 The configured provider/model determines where inference data is sent. This is
 not a fully offline pipeline by default.
@@ -122,7 +126,7 @@ not a fully offline pipeline by default.
 | Storage | Contents and lifetime |
 |---|---|
 | Lightroom Documents/LR Stock Metadata Jobs by default | Local manifest, previews, active pointer, downloaded completed result, and applied marker. Kept until deleted on request or by a separate cleanup |
-| Server `_jobs/` by default | Manifest, upload hashes, JPEGs, status, photo checkpoints, agency-review state, model-failure diagnostics, final result. Kept until deleted on request or by a separate cleanup |
+| Server `_jobs/` by default | Manifest, upload hashes, JPEGs, status, photo checkpoints, landmark lists, agency-review state, model-failure diagnostics, final result. Kept until deleted on request or by a separate cleanup |
 | Resized inference artifacts | The adapter can create `_resized_for_ai/` intermediates alongside processing data |
 
 Server relative paths resolve from the process working directory; launch from

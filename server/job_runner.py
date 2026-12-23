@@ -12,6 +12,7 @@ from .photo_metadata_adapter import (
     MissingGpsError,
     UnreadablePreviewError,
     generate_metadata_for_image,
+    receive_landmark_lists,
 )
 from .structured_model import ModelTimeoutError, StructuredModelError
 
@@ -116,6 +117,18 @@ class JobRunner:
                     job_id, {**event, "task": f"{event['task']}/{photo_id}"}
                 )
 
+            def save_landmarks(lists: dict, photo_id: str = photo.photo_id) -> None:
+                try:
+                    self.store.save_landmarks(job_id, photo_id, lists)
+                except Exception as exc:
+                    # Only a record: the photo goes on without it.
+                    self.logger.warning(
+                        "job_landmarks_write_failed job_id=%s photo_id=%s error=%s",
+                        job_id,
+                        photo_id,
+                        type(exc).__name__,
+                    )
+
             try:
                 self.store.set_status(
                     job_id,
@@ -128,11 +141,12 @@ class JobRunner:
                     ),
                     errors=list(failures),
                 )
-                metadata = generate_metadata_for_image(
-                    str(self.store.preview_path(job_id, photo.photo_id)),
-                    photo.original_filename,
-                    diagnostics=record_failure,
-                )
+                with receive_landmark_lists(save_landmarks):
+                    metadata = generate_metadata_for_image(
+                        str(self.store.preview_path(job_id, photo.photo_id)),
+                        photo.original_filename,
+                        diagnostics=record_failure,
+                    )
                 result = JobPhotoResult(photo_id=photo.photo_id, **metadata)
                 self.store.save_checkpoint(job_id, result)
                 completed[photo.photo_id] = result

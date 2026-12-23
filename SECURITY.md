@@ -26,9 +26,13 @@ control, authentication, and encrypted transport.
   previews and associated processing context to Gemini or OpenAI and incur
   charges; provider policies apply.
 - Nominatim reverse lookup and Wikipedia geosearch can receive GPS coordinates
-  even when cloud AI fallback is disabled. That flag is not an offline-mode
-  switch. Empty configuration values can fall through to built-in service URLs;
-  do not assume blanking a URL disables network access.
+  even when cloud AI fallback is disabled. Nominatim receives the position to 6
+  decimals; Wikipedia receives it rounded to 3 decimals (about 100 m), with the
+  search radius. That flag is not an offline-mode switch. Empty configuration
+  values can fall through to built-in service URLs; do not assume blanking a URL
+  disables network access.
+- Each job keeps `landmarks.json`: the names, distances and descriptions of the
+  places near each photo. It can show where a photo was taken.
 - Durable previews, results, review checkpoints, raw model-failure diagnostics,
   and resized inference images can remain on disk. The server and plug-in don't
   delete jobs by themselves: finished jobs stay, with previews and results,
