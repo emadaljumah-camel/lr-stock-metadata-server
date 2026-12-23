@@ -26,7 +26,7 @@ download and apply the finished metadata.
 
 | Component | Requirement and evidence |
 |---|---|
-| Lightroom | Lightroom Classic, separately installed and licensed. The plug-in declares SDK/minimum 6.0 and version 1.4.0. No tested Lightroom release matrix is established. |
+| Lightroom | Lightroom Classic, separately installed and licensed. The plug-in declares SDK/minimum 6.0 and version 1.5.0. No tested Lightroom release matrix is established. |
 | Python | Source uses Python 3.10+ syntax. The existing Windows Python 3.14.4 environment passed 43 mocked/unit tests during this documentation review; other versions were not tested in this review. |
 | Model server | LM Studio or a compatible OpenAI-style endpoint with an image-capable model loaded. Model IDs are configurable, not a tested compatibility list. |
 | Photos | Every submitted photo needs GPS in the catalog, and Lightroom must export JPEG previews with readable GPS EXIF. The server rejects previews without GPS. |
@@ -278,7 +278,7 @@ Only one active client job is tracked at a time. Use
 | Failed/interrupted job no longer wanted | More Options offers confirmed deletion of server artifacts and local previews |
 | Result downloaded but application failed | Cached results remain for retry; inspect possibly changed photos first |
 | Job marked applied | Ordinary rechecking does not apply it again |
-| Completed job older than the retention period, results never downloaded | The server has deleted them; see [old job removal](#old-job-removal) |
+| Completed job removed by a cleanup, results never downloaded | The results are lost; choose **Clear Job** and submit again. See [old job removal](#old-job-removal) |
 
 Application uses **batches of 25 photos**, not a single all-or-nothing batch.
 Earlier writes can remain if a later batch fails. A local applied flag is saved
@@ -294,36 +294,41 @@ all catalog metadata.
 
 ## Old job removal
 
-Old jobs are removed automatically. **Deletion is permanent**: nothing goes to
-the Recycle Bin. Photos and metadata already applied in the Lightroom catalog
-aren't affected.
+The server and plug-in don't delete jobs by themselves. A finished job stays,
+with its previews and results, until it is deleted on request or by a separate
+cleanup that you set up. **Without such a cleanup, jobs use more and more disk
+space**, both in the server's job folder and in the plug-in's local job storage
+on each Lightroom computer.
 
-- **Server:** completed jobs are deleted with their previews and results 7 days
-  after completion, checked at startup and after each completed job. Change the
-  period with `server.job_retention_days`; 0 turns server deletion off.
-  Unfinished, failed, interrupted, running and unreadable jobs, and loose files,
-  are never deleted automatically.
-- **Plug-in:** after submitting or applying a job, each Lightroom computer
-  deletes its local job folders created more than 7 days ago, except the active
-  job's. This period is fixed and has no setting.
+Deletion on request means **Delete Job** for a failed or interrupted job in
+**Check Job Status**, or `DELETE /jobs/{job_id}` for any job that isn't
+running, which removes only the server's copy. **Deletion is permanent.** Photos
+and metadata already applied in the Lightroom catalog aren't affected.
 
-**Results not applied within the period can be lost**; submit those photos
-again. If **Check Job Status** had not downloaded the results before the server
-deleted them, it says the job wasn't found and offers **Clear Job**. Until
-cleared, the job stays active and blocks new submissions. Choose **Clear Job**,
-then submit those photos again.
+**If a cleanup removes a job before its results are applied, they are lost.**
+When the server no longer has the job, **Check Job Status** says it wasn't found
+and offers **Clear Job**. Until cleared, the job stays active and blocks new
+submissions. Choose **Clear Job**, then submit those photos again.
+
+A cleanup of your own should leave the active job's local folder, the one named
+in `active_job.json`. Without that folder, **Check Job Status** stops with an
+error and can't offer **Clear Job**.
 
 ## Updating an installation
 
-Version 1.4.0 starts deleting old jobs, including ones that already exist: on
-the server when it first starts, and in the plug-in at the first submit or
-apply. Before updating, apply or copy anything older than 7 days that you want
-to keep, and set `server.job_retention_days: 0` first to keep server jobs.
+Server version 1.6.0 and plug-in version 1.5.0 no longer delete jobs by
+themselves. `server.job_retention_days` no longer does anything and can be
+removed from your configuration. See [old job removal](#old-job-removal).
+Update both: a 1.5.0 server still deletes old completed jobs, and a 1.4.0
+plug-in still deletes old local job folders.
 
-Server version 1.5.0 adds [variety and balance](server/README.md#variety-and-balance)
-limits to the agency review, so fewer photos can go to Getty. The plug-in stays
-at 1.4.0. An agency review interrupted before the update starts again; finished
-titles and descriptions are kept. `target_getty_ratio` is now ignored.
+Version 1.4.0 introduced that automatic removal. Updating from an earlier
+version straight to the versions above doesn't start it.
+
+Server version 1.5.0 added [variety and balance](server/README.md#variety-and-balance)
+limits to the agency review, so fewer photos can go to Getty. An agency review
+interrupted before that update starts again; finished titles and descriptions
+are kept. `target_getty_ratio` is now ignored.
 
 1. Finish the active job or delete it before updating. Stop the server and
    close/reload Lightroom as appropriate. Update the server and plug-in
@@ -369,14 +374,15 @@ Keep backups and avoid mixing server/plug-in versions during an active job.
 
 Previews can contain GPS and other embedded metadata. Server jobs, raw model
 diagnostics, uploaded images, and local recovery artifacts can be retained.
-Only the jobs described under [old job removal](#old-job-removal) are deleted
-automatically, and there is no application-level encryption.
+The application doesn't delete them by itself (see
+[old job removal](#old-job-removal)), and there is no application-level
+encryption.
 See [SECURITY.md](SECURITY.md) before sharing data or enabling network access.
 
 Run the automated suites from the repository root:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter server.test_job_reliability server.test_location_lookup server.test_job_retention server.test_agency_balance -q
+.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter server.test_job_reliability server.test_location_lookup server.test_agency_balance -q
 ```
 
 These use mocks and synthetic fixtures.

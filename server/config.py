@@ -49,17 +49,6 @@ def int_setting(path: str, default: int, *env_names: str) -> int:
         return default
 
 
-def parse_job_retention_days(value) -> int | None:
-    """Days to keep completed jobs; 0 keeps them all, None marks an invalid value."""
-    if value in (None, ""):
-        return 7
-    if type(value) is not int or value < 0:
-        return None
-    return value
-
-
-# Not int_setting: a mistyped value must not fall back to a period that deletes.
-JOB_RETENTION_DAYS = parse_job_retention_days(_config_value("server.job_retention_days"))
 HOST = str(setting("server.host", "127.0.0.1", "LR_METADATA_HOST"))
 PORT = int_setting("server.port", 8008, "LR_METADATA_PORT")
 JOBS_DIR = Path(str(setting("server.jobs_dir", "_jobs", "LR_METADATA_JOBS_DIR"))).resolve()

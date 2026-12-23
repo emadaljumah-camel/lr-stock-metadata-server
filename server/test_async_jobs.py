@@ -5,9 +5,11 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -249,6 +251,74 @@ class JobEndpointTests(unittest.TestCase):
             response = client.delete("/jobs/running-job")
         self.assertEqual(response.status_code, 409)
 
+    def test_startup_marks_a_running_job_interrupted(self) -> None:
+        main.JOB_STORE.create_job(job_request("running-job"))
+        main.JOB_STORE.set_status(
+            "running-job", "running", JobProgress(total_photos=1)
+        )
+        with TestClient(main.app) as client:
+            status = client.get("/jobs/running-job/status")
+        self.assertEqual(status.json()["status"], "interrupted")
+
+    def test_an_old_completed_job_is_never_removed_by_the_server(self) -> None:
+        store = main.JOB_STORE
+        store.create_job(job_request("old-job"))
+        store.set_status("old-job", "completed", JobProgress(total_photos=1))
+        status_path = store.job_dir("old-job") / "status.json"
+        payload = json.loads(status_path.read_text(encoding="utf-8"))
+        payload["updated_at"] = payload["completed_at"] = "2020-01-01T00:00:00+00:00"
+        status_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        def contents() -> dict[str, bytes]:
+            directory = store.job_dir("old-job")
+            return {
+                path.relative_to(directory).as_posix(): path.read_bytes()
+                for path in directory.rglob("*")
+                if path.is_file()
+            }
+
+        before = contents()
+        threads_before = set(threading.enumerate())
+
+        with TestClient(main.app):
+            pass
+        store.create_job(job_request("new-job"))
+        store.save_preview_bytes("new-job", "photo-1", JPEG)
+        # The server's own runner settings, over the temporary store.
+        runner = JobRunner(store, 1, logging.getLogger("test-job-runner"))
+        with (
+            patch("server.job_runner.generate_metadata_for_image", return_value=METADATA),
+            patch(
+                "server.job_runner.review_agency_assignments",
+                side_effect=lambda **kwargs: kwargs["results"],
+            ),
+        ):
+            runner.process("new-job")
+        runner.executor.shutdown(wait=True)
+        for thread in set(threading.enumerate()) - threads_before:
+            thread.join(10)
+
+        self.assertEqual(store.get_status("new-job")["status"], "completed")
+        self.assertEqual(contents(), before)
+
+    def test_a_job_removed_from_outside_is_unknown(self) -> None:
+        store = main.JOB_STORE
+        store.create_job(job_request("removed-job"))
+        store.set_status("removed-job", "completed", JobProgress(total_photos=1))
+        with TestClient(main.app) as client:
+            self.assertEqual(
+                client.get("/jobs/removed-job/status").status_code, 200
+            )
+            shutil.rmtree(store.job_dir("removed-job"))
+            for response in (
+                client.get("/jobs/removed-job/status"),
+                client.get("/jobs/removed-job/result"),
+                client.delete("/jobs/removed-job"),
+            ):
+                with self.subTest(request=str(response.request.url)):
+                    self.assertEqual(response.status_code, 404)
+                    self.assertEqual(response.json()["detail"], "Unknown job")
+
     def test_job_containing_context_is_rejected(self) -> None:
         payload = job_request("context-job").model_dump(mode="json")
         payload["photos"][0]["context"] = {}
@@ -266,7 +336,7 @@ class JobEndpointTests(unittest.TestCase):
 
 class ContractDefaultTests(unittest.TestCase):
     def test_default_plugin_version_matches_plugin(self) -> None:
-        self.assertEqual(job_request().plugin_version, "1.4.0")
+        self.assertEqual(job_request().plugin_version, "1.5.0")
 
     def test_runner_passes_only_preview_and_filename_to_adapter(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -297,6 +367,24 @@ class ContractDefaultTests(unittest.TestCase):
             config_path = Path(tmp) / "config.yaml"
             config_path.write_text(
                 'server:\n  port: 8123\n  upload_dir: "_uploads"\n', encoding="utf-8"
+            )
+            env = {**os.environ, "LR_METADATA_CONFIG": str(config_path)}
+            completed = subprocess.run(
+                [sys.executable, "-c", "import server.config as c; print(c.PORT)"],
+                cwd=str(Path(__file__).resolve().parents[1]),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        self.assertEqual(completed.returncode, 0, completed.stderr[-800:])
+        self.assertEqual(completed.stdout.strip(), "8123")
+
+    def test_yaml_with_the_retired_retention_setting_still_loads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.yaml"
+            config_path.write_text(
+                "server:\n  port: 8123\n  job_retention_days: 3\n", encoding="utf-8"
             )
             env = {**os.environ, "LR_METADATA_CONFIG": str(config_path)}
             completed = subprocess.run(
@@ -379,8 +467,8 @@ class LightroomAsyncContractTests(unittest.TestCase):
 
     def test_plugin_sends_no_context_and_reports_new_version(self) -> None:
         self.assertNotIn("context", self.submit_source.lower())
-        self.assertIn('plugin_version = "1.4.0"', self.submit_source)
-        self.assertIn("major = 1, minor = 4, revision = 0", self.info_source)
+        self.assertIn('plugin_version = "1.5.0"', self.submit_source)
+        self.assertIn("major = 1, minor = 5, revision = 0", self.info_source)
 
     def test_submit_returns_after_queue_acknowledgement(self) -> None:
         self.assertIn("JobClient.submit", self.submit_source)
@@ -401,6 +489,17 @@ class LightroomAsyncContractTests(unittest.TestCase):
         self.assertIn("completed_result.json", self.check_source)
         self.assertIn("Delete Job", self.check_source)
         self.assertIn("JobClient.delete", self.check_source)
+
+    def test_a_missing_job_offers_clear_job(self) -> None:
+        missing = self.check_source.split('match("HTTP error 404") then', 1)[1]
+        missing = missing.split("Stock metadata status error", 1)[0]
+        self.assertIn('"Clear Job",\n                    "Keep Job"', missing)
+        self.assertIn(
+            'if clear == "ok" then\n'
+            "                    local cleared, clearError = JobState.deleteActive(jobRoot)",
+            missing,
+        )
+        self.assertIn("It may have been removed by a cleanup.", missing)
 
     def test_failed_job_dialog_caps_the_error_list(self) -> None:
         self.assertIn("local MAX_LISTED_ERRORS = 20", self.check_source)

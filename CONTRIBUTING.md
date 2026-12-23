@@ -9,7 +9,7 @@ changes in an issue first. Keep patches focused and preserve unrelated changes.
 Use the repository virtual environment and run from its root:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter server.test_job_reliability server.test_location_lookup server.test_job_retention server.test_agency_balance -q
+.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter server.test_job_reliability server.test_location_lookup server.test_agency_balance -q
 .\.venv\Scripts\python.exe -m pip check
 git diff --check
 ```

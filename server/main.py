@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import logging
-from threading import Thread
 
 from fastapi import Body, FastAPI, Header, HTTPException
 
-from .config import JOB_RETENTION_DAYS, JOBS_DIR, MAX_JOB_WORKERS
+from .config import JOBS_DIR, MAX_JOB_WORKERS
 from .job_models import CreateJobRequest, PreviewUploadRequest
 from .job_runner import JobRunner
 from .job_store import JobConflictError, JobStore, PreviewConflictError
@@ -13,7 +12,7 @@ from .job_store import JobConflictError, JobStore, PreviewConflictError
 
 app = FastAPI(
     title="Lightroom Stock Metadata Server",
-    version="1.5.0",
+    version="1.6.0",
     root_path="/metadata",
 )
 
@@ -21,44 +20,13 @@ LOGGER = logging.getLogger("lr-stock-metadata")
 JOB_STORE = JobStore(JOBS_DIR)
 
 
-def delete_old_jobs() -> None:
-    if JOB_RETENTION_DAYS is None:
-        LOGGER.error(
-            "job_cleanup_skipped server.job_retention_days must be a whole number, 0 or more"
-        )
-        return
-    try:
-        deleted, failed = JOB_STORE.delete_expired_jobs(JOB_RETENTION_DAYS)
-    except OSError as exc:
-        LOGGER.error("job_cleanup_failed error=%s", type(exc).__name__)
-        return
-    for job_id, error in failed.items():
-        LOGGER.warning("job_cleanup_delete_failed job_id=%s error=%s", job_id, error)
-    if deleted or failed:
-        LOGGER.info(
-            "job_cleanup deleted=%s failed=%s deleted_job_ids=%s",
-            len(deleted),
-            len(failed),
-            ",".join(deleted),
-        )
-
-
-def start_job_cleanup() -> Thread:
-    """Run the cleanup aside, so that neither startup nor the job worker waits."""
-    # Not a daemon: stopping the server doesn't cut a folder deletion in half.
-    thread = Thread(target=delete_old_jobs, name="job-cleanup")
-    thread.start()
-    return thread
-
-
-JOB_RUNNER = JobRunner(JOB_STORE, MAX_JOB_WORKERS, LOGGER, on_completed=start_job_cleanup)
+JOB_RUNNER = JobRunner(JOB_STORE, MAX_JOB_WORKERS, LOGGER)
 
 
 @app.on_event("startup")
 def recover_interrupted_jobs() -> None:
     for job_id in JOB_STORE.mark_running_jobs_interrupted():
         LOGGER.warning("job_interrupted_after_restart job_id=%s", job_id)
-    start_job_cleanup()
 
 
 @app.get("/health")

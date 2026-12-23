@@ -1,13 +1,8 @@
 local LrFileUtils = import "LrFileUtils"
 local LrPathUtils = import "LrPathUtils"
-local LrTasks = import "LrTasks"
 local json = require "json"
 
 local JobState = {}
-
-local RETENTION_SECONDS = 7 * 24 * 60 * 60
--- Captures the date and time of job_YYYYMMDD-HHMMSS-NNNNNN.
-local JOB_FOLDER_PATTERN = "^job_(%d%d%d%d%d%d%d%d%-%d%d%d%d%d%d)%-%d%d%d%d%d%d$"
 
 local function ensureDirectory(path)
     if not LrFileUtils.exists(path) then LrFileUtils.createAllDirectories(path) end
@@ -82,33 +77,6 @@ function JobState.deleteFolder(folder)
         return false, "Could not delete local job folder: " .. folder
     end
     return true
-end
-
--- Permanently deletes job folders created more than 7 days ago, except the
--- active job's. Nothing is deleted unless the active-job file can be read.
--- Failures are ignored, so that submitting and applying carry on.
-function JobState.deleteOldFolders(jobRoot)
-    LrTasks.pcall(function()
-        local active = JobState.loadActive(jobRoot)
-        if type(active) ~= "table" or type(active.job_folder) ~= "string" then return end
-        local activeName = string.lower(LrPathUtils.leafName(active.job_folder) or "")
-        if not activeName:match("^job_") then return end
-
-        -- Folder names use local time in this format, so text order is date order.
-        local cutoff = os.date("%Y%m%d-%H%M%S", os.time() - RETENTION_SECONDS)
-        local old = {}
-        for path in LrFileUtils.directoryEntries(jobRoot) do
-            local name = LrPathUtils.leafName(path)
-            local created = name:match(JOB_FOLDER_PATTERN)
-            if created and created < cutoff and string.lower(name) ~= activeName
-                and LrFileUtils.exists(path) == "directory" then
-                old[#old + 1] = path
-            end
-        end
-        for _, path in ipairs(old) do
-            LrTasks.pcall(function() LrFileUtils.delete(path) end)
-        end
-    end)
 end
 
 return JobState

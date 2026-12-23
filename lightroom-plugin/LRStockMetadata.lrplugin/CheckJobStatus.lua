@@ -202,7 +202,6 @@ LrTasks.startAsyncTask(function()
             active.job_id = submitted.job_id or active.job_id
             active.status = submitted.status or "running"
             JobState.saveActive(jobRoot, active)
-            JobState.deleteOldFolders(jobRoot)
         end
 
         progress:setCaption("Checking server status...")
@@ -212,7 +211,7 @@ LrTasks.startAsyncTask(function()
             if tostring(statusError or ""):match("HTTP error 404") then
                 local clear = LrDialogs.confirm(
                     "Stock metadata job not found",
-                    "The server no longer has job " .. tostring(active.job_id) .. ". Completed jobs are deleted after 7 days.\n\nClear it to start a new job. No photo or metadata in Lightroom is changed.",
+                    "The server no longer has job " .. tostring(active.job_id) .. ". It may have been removed by a cleanup.\n\nClear it to start a new job. No photo or metadata in Lightroom is changed.",
                     "Clear Job",
                     "Keep Job"
                 )
@@ -323,5 +322,4 @@ LrTasks.startAsyncTask(function()
     active.applied_at = os.time()
     JobState.saveActive(jobRoot, active)
     LrDialogs.message("Stock metadata job applied", "Job: " .. active.job_id .. "\nUpdated: " .. tostring(summaryOrError.updated), "info")
-    JobState.deleteOldFolders(jobRoot)
 end)
