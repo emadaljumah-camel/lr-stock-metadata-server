@@ -30,7 +30,7 @@ flowchart LR
 | API | [main.py](../server/main.py): health, durable jobs, uploads, status/results, and deletion |
 | Persistence/execution | [job_store.py](../server/job_store.py) and [job_runner.py](../server/job_runner.py) |
 | Metadata generation | [photo_metadata_adapter.py](../server/photo_metadata_adapter.py): preview EXIF, location lookup, local inference/cloud fallback, normalized metadata |
-| Agency review | [agency_reviewer.py](../server/agency_reviewer.py): sequence windows, quality/merit, diversity, review/recovery checkpoints |
+| Agency review | [agency_reviewer.py](../server/agency_reviewer.py): sequence windows, quality/merit, place views, diversity, review/recovery checkpoints. [agency_balance.py](../server/agency_balance.py): shoots, location limit, maximum share and their settings |
 | Model validation | [structured_model.py](../server/structured_model.py), [models.py](../server/models.py), and [job_models.py](../server/job_models.py) |
 
 There is no learning database or model-training component. Durable server
@@ -80,6 +80,25 @@ This shows the successful path. Export, missing GPS, inference, review, network,
 validation, catalog access, and persistence failures can interrupt it.
 The server can complete while the Lightroom computer is disconnected only
 after it has acknowledged the queued submission; the server/model still run.
+
+### Agency review order
+
+```mermaid
+flowchart TD
+    G[1. Group review] --> C[2. Second look at commercial near misses]
+    C --> P[3. Place-view pick per shoot of 8 or more]
+    P --> D[4. Duplicate check, per 10-minute period]
+    D --> L[5. At most 3 per location and period]
+    L --> M[6. At most 30 percent per shoot of 8 or more]
+```
+
+Models decide steps 1 to 4; code applies steps 5 and 6. In step 4 code divides
+each proposed group by period and keeps every confirmation request to 30 photos
+or fewer. Steps 4 to 6 only remove photos from Getty, so a shoot can end under
+the 10% minimum that the pick aims for. A long stay with changing light can send
+more photos from one place. Positions and capture times come from the previews, so the job
+contract and plug-in are unchanged. See
+[variety and balance](../server/README.md#variety-and-balance).
 
 ### Image and location behavior
 

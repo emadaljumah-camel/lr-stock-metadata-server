@@ -249,9 +249,18 @@ The Instructions field contains one of:
 
 The initial metadata pass establishes editorial/commercial classification.
 Optional comparative review can change destination while preserving that
-classification. Sequence review uses merit, technical thresholds, and diversity;
-the Getty ratio is a planning target, not a quota or acceptance guarantee.
-See [routing configuration and pipeline](server/README.md#processing-and-routing).
+classification. Sequence review uses merit, technical thresholds, and diversity.
+
+The review also keeps Getty varied, in this order: group review, a second look at
+commercial near misses, a pick of views that show the place for each shoot of 8
+or more, the duplicate check, at most 3 Getty photos within 300 m, and at most
+30% of each shoot of 8 or more. The duplicate check and the 3-photo limit work
+within 10-minute periods, so a long stay with changing light can send more
+photos from one place. The pick aims for at least 10%, but the later steps only
+remove photos, so **Getty can end under that minimum**. None of this is a quota
+or acceptance guarantee. See
+[variety and balance](server/README.md#variety-and-balance) for the rules and
+settings.
 
 ## Recovery and rollback
 
@@ -300,8 +309,9 @@ aren't affected.
 
 **Results not applied within the period can be lost**; submit those photos
 again. If **Check Job Status** had not downloaded the results before the server
-deleted them, it reports `HTTP error 404` and the job stays active, which blocks
-new submissions. Choose **Clear Job**, then submit those photos again.
+deleted them, it says the job wasn't found and offers **Clear Job**. Until
+cleared, the job stays active and blocks new submissions. Choose **Clear Job**,
+then submit those photos again.
 
 ## Updating an installation
 
@@ -309,6 +319,11 @@ Version 1.4.0 starts deleting old jobs, including ones that already exist: on
 the server when it first starts, and in the plug-in at the first submit or
 apply. Before updating, apply or copy anything older than 7 days that you want
 to keep, and set `server.job_retention_days: 0` first to keep server jobs.
+
+Server version 1.5.0 adds [variety and balance](server/README.md#variety-and-balance)
+limits to the agency review, so fewer photos can go to Getty. The plug-in stays
+at 1.4.0. An agency review interrupted before the update starts again; finished
+titles and descriptions are kept. `target_getty_ratio` is now ignored.
 
 1. Finish the active job or delete it before updating. Stop the server and
    close/reload Lightroom as appropriate. Update the server and plug-in
@@ -347,7 +362,7 @@ Keep backups and avoid mixing server/plug-in versions during an active job.
 | Metadata unchanged after submission | Run Check Job Status / Apply Results |
 | Stuck active job | Recover/check it; failed/interrupted jobs offer resume or confirmed deletion |
 | Apply error | Inspect partial writes; cached results can be retried without regeneration |
-| Check Job Status reports `HTTP error 404` | The server no longer has the job; see [old job removal](#old-job-removal) |
+| Check Job Status says the job wasn't found | The server no longer has the job; choose **Clear Job** and see [old job removal](#old-job-removal) |
 | Cloud fallback fails | Check enabled flag, provider/model, and blank-YAML/environment key handling |
 
 ## Privacy, development, and license
@@ -361,7 +376,7 @@ See [SECURITY.md](SECURITY.md) before sharing data or enabling network access.
 Run the automated suites from the repository root:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter server.test_job_reliability server.test_location_lookup server.test_job_retention -q
+.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter server.test_job_reliability server.test_location_lookup server.test_job_retention server.test_agency_balance -q
 ```
 
 These use mocks and synthetic fixtures.

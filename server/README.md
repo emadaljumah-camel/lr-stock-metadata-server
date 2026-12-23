@@ -31,6 +31,7 @@ not invitations to fall back to the environment. Restart after edits.
 | `models.fallback_provider` | gemini or openai |
 | Provider API keys | Keep YAML cloud keys blank and use `GEMINI_API_KEY` or `OPENAI_API_KEY` |
 | `metadata.agency_review` | Comparative sequence-review settings |
+| `metadata.agency_review.balance` | [Variety and balance limits](#variety-and-balance) at Getty |
 | `geocoding` | Nominatim reverse lookup and Wikipedia nearby lookup |
 
 Both timeouts are YAML only and must be positive finite numbers; anything else
@@ -60,13 +61,87 @@ configuration environment.
    names in its `summary`.
 4. Persist each completed photo result in a job checkpoint.
 5. If enabled, review related photos comparatively for technical merit,
-   Getty suitability, and duplicate/sequence diversity.
+   Getty suitability, duplicate/sequence diversity, and
+   [variety and balance](#variety-and-balance).
 6. Save final ordered results after required review finishes.
 
 The review preserves the initial editorial/commercial classification while
 adjusting agency destination. Thresholds, overlapping review windows, retries,
 and commercial recovery are in [agency_reviewer.py](agency_reviewer.py).
-Getty ratio targets do not guarantee a fixed count or agency acceptance.
+No limit guarantees a fixed Getty count or agency acceptance.
+
+### Variety and balance
+
+The agency review runs in this order. Steps 4 to 6 only remove photos from
+Getty, so **a shoot can end below the minimum share**. That is intended.
+
+1. **Group review** of neighbouring photos.
+2. **Second look** at commercial near misses.
+3. **Place-view pick**, for each shoot of 8 or more. It chooses the photos that
+   show the place best, including ones already at Getty: 1 per shoot, 2 for 40
+   or more, and more only to reach 10% Getty. Candidates need the minimum
+   technical score. A shoot with up to 100 candidates takes one model request.
+   One with more than 100 candidates is picked in groups of at most 100, then
+   once more from the groups' picks.
+4. **Duplicate check.** One overview request proposes groups; each group is then
+   divided by [period](#periods), so photos of different periods are never
+   duplicates of each other. Each part of 2 or more is confirmed on full images,
+   and keeps one photo, or a second that is clearly different. No confirmation
+   request holds more than 30 photos: a larger part is confirmed in pieces, then
+   the photos kept are confirmed once more together. A piece judged unrelated
+   keeps all its photos. A place view can lose here.
+5. **Location limit**, every shoot: at most 3 Getty photos within 300 m **in the
+   same period**. Place views with priority go first, then higher Getty score,
+   technical score and job order.
+6. **Maximum share**, shoots of 8 or more: at most 30% (rounded up) at Getty.
+   The lowest move first; place views with priority stay.
+
+Priority goes to the best place view of each location in the whole job, by Getty
+score, technical score and job order. It is decided after the duplicate check:
+a view within 300 m of one that already has priority gets none, and competes
+like any other Getty photo. With the location limit off, every place view has
+priority, as does one without a position.
+
+A shoot is a run of photos in one job with no gap over 60 minutes and no step
+over 5 km, using position and capture time read from the previews. If any photo
+has no capture time, the job's photo order is used and only distance splits. A
+photo without a readable position isn't counted by the location limit. The
+limits know only the current job.
+
+#### Periods
+
+Each shoot is divided into periods of 10 minutes, counted from its earliest
+capture: a photo taken exactly 10 minutes after the first is in the second
+period. A shoot with any capture time missing is one period.
+
+Because the location limit and the duplicate check work per period, **a long
+stay with changing light can send more photos from one place**.
+
+Settings are under `metadata.agency_review.balance` (YAML only; an unusable
+value gives the default):
+
+| Setting | Default | Off |
+|---|---|---|
+| `minimum_shoot_size` | 8 | |
+| `maximum_getty_ratio` | 0.30 | 1.0 |
+| `minimum_getty_ratio` | 0.10 | 0 |
+| `place_views` | 1 | 0 |
+| `place_views_large_shoot` | 2 | 0 |
+| `large_shoot_size` | 40 | |
+| `maximum_per_location` | 3 | 0 |
+| `location_radius_meters` | 300 | |
+| `period_minutes` | 10 | 0 (the whole job is one period) |
+
+Turning off place views for a shoot size also turns off the minimum for it. The
+former `target_getty_ratio` setting is ignored.
+
+A photo moved by steps 3, 5 or 6 says so in its `reason`, for example
+`balance:location_limit moved out`. The `summary` in `agency_review.json` counts
+these moves in `balance_moves`, and reports `shoots` and
+`photos_without_position`. A failed or invalid pick follows the usual
+[failure handling](#jobs-persistence-and-failure-handling): the job ends
+resumable and no routing changes. A review interrupted under an older server
+version starts again; finished photo metadata is kept.
 
 Nominatim and Wikipedia lookups can transmit GPS independently of cloud AI
 fallback. The pipeline is not offline merely because fallback is disabled.
@@ -169,7 +244,7 @@ which may need removing by hand.
 From the repository root:
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter server.test_job_reliability server.test_location_lookup server.test_job_retention -q
+.\.venv\Scripts\python.exe -m unittest server.test_async_jobs server.test_agency_reviewer server.test_photo_metadata_adapter server.test_job_reliability server.test_location_lookup server.test_job_retention server.test_agency_balance -q
 ```
 
 See [architecture](../docs/ARCHITECTURE.md) and [security](../SECURITY.md).

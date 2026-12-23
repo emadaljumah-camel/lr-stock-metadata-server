@@ -52,7 +52,28 @@ metadata:
     minimum_getty_score: 73
     preferred_getty_per_sequence: 1
     maximum_getty_per_sequence: 2
-    target_getty_ratio: 0.20
+    # Keeps Getty varied and balanced. YAML only; an unusable value gives the
+    # default. Getty can end below the minimum: the limits below only remove.
+    balance:
+      # A shoot is a run of photos in one job with no gap over 60 minutes and no
+      # step over 5 km. Smaller shoots get no place view or share limit.
+      minimum_shoot_size: 8
+      # Share of a shoot, rounded up. 1.0 turns the maximum off.
+      maximum_getty_ratio: 0.30
+      # Share of a shoot, rounded down. Only place views fill it. 0 turns it off.
+      minimum_getty_ratio: 0.10
+      # Place views picked per shoot. 0 turns off the pick and the minimum.
+      place_views: 1
+      place_views_large_shoot: 2
+      large_shoot_size: 40
+      # Getty photos per location and period, in every shoot. 0 turns it off.
+      # A long stay with changing light can send more photos from one place.
+      maximum_per_location: 3
+      location_radius_meters: 300
+      # Each shoot is divided into periods, counted from its first capture. Only
+      # photos of one period are duplicates of each other. 0 turns periods off:
+      # the whole job is one period.
+      period_minutes: 10
     commercial_recovery:
       enabled: true
       preliminary_technical_score: 80

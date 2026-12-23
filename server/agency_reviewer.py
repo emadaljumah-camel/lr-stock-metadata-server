@@ -1,13 +1,23 @@
 from __future__ import annotations
 
 import json
+import math
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterable
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .agency_balance import (
+    load_balance_settings,
+    over_location_limit,
+    over_maximum_share,
+    priority_place_views,
+    read_photo_facts,
+    split_periods,
+    split_shoots,
+)
 from .config import int_setting, setting
 from .job_models import JobPhotoResult
 from .photo_metadata_adapter import (
@@ -30,10 +40,14 @@ from .structured_model import (
 )
 
 
-AGENCY_REVIEW_SCHEMA_VERSION = 6
+AGENCY_REVIEW_SCHEMA_VERSION = 7
 DEFAULT_MODEL_MAX_ATTEMPTS = 3
 COMMERCIAL_RECOVERY_MAX_ATTEMPTS = DEFAULT_MODEL_MAX_ATTEMPTS
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 900
+# Larger shoots are picked in groups so that a request fits the model's context.
+PLACE_VIEW_MAXIMUM_CANDIDATES = 100
+# Full-size images in one duplicate confirmation, so that it fits the context.
+CONFIRMATION_MAXIMUM_PHOTOS = 30
 
 
 class AgencyReviewFailure(RuntimeError):
@@ -85,13 +99,6 @@ def _bool_setting(path: str, default: bool, *env_names: str) -> bool:
     if isinstance(value, bool):
         return value
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _float_setting(path: str, default: float, *env_names: str) -> float:
-    try:
-        return float(setting(path, default, *env_names))
-    except (TypeError, ValueError):
-        return default
 
 
 def _decision_response_format(
@@ -155,6 +162,37 @@ def _agency_review_response_format() -> dict[str, object]:
 
 def _commercial_recovery_response_format() -> dict[str, object]:
     return _decision_response_format("commercial_recovery_decisions", ["commercial"])
+
+
+def _place_view_response_format(maximum_picks: int) -> dict[str, object]:
+    pick_schema = {
+        "type": "object",
+        "properties": {
+            "photo_id": {"type": "string"},
+            "reason": {"type": "string"},
+        },
+        "required": ["photo_id", "reason"],
+        "additionalProperties": False,
+    }
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "agency_place_views",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "picks": {
+                        "type": "array",
+                        "items": pick_schema,
+                        "maxItems": maximum_picks,
+                    }
+                },
+                "required": ["picks"],
+                "additionalProperties": False,
+            },
+        },
+    }
 
 
 def _global_dedup_response_format(maximum_per_sequence: int) -> dict[str, object]:
@@ -391,17 +429,7 @@ def review_agency_assignments(
             "PHOTO_METADATA_AGENCY_REVIEW_MAXIMUM_PER_SEQUENCE",
         ),
     )
-    target_getty_ratio = max(
-        0.0,
-        min(
-            _float_setting(
-                "metadata.agency_review.target_getty_ratio",
-                0.20,
-                "PHOTO_METADATA_AGENCY_REVIEW_TARGET_GETTY_RATIO",
-            ),
-            1.0,
-        ),
-    )
+    balance = load_balance_settings()
     model = str(
         setting(
             "metadata.agency_review.model",
@@ -541,6 +569,89 @@ def review_agency_assignments(
                 minimum_getty_score=commercial_recovery_minimum_getty_score,
             )
         )
+    photo_ids = [item.photo_id for item in results]
+    facts = {
+        photo_id: read_photo_facts(preview_paths[photo_id]) for photo_id in photo_ids
+    }
+    shoots = split_shoots(photo_ids, facts)
+    periods = split_periods(shoots, facts, balance.period_minutes)
+    provisional_decisions = provisional_decisions.copy()
+    place_views: set[str] = set()
+    balance_moves: dict[str, list[str]] = {}
+    move_counts = {"place_view": 0, "location_limit": 0, "maximum_share": 0}
+
+    def record_move(photo_id: str, rule: str) -> None:
+        balance_moves.setdefault(photo_id, []).append(rule)
+        move_counts[rule] += 1
+
+    def saved_or_new_picks(
+        key: str, photos: list[JobPhotoResult], requested: int
+    ) -> list[dict[str, str]]:
+        """One pick request, or its saved reply. ``key`` names the request."""
+        nonlocal client
+        expected_ids = [item.photo_id for item in photos]
+        saved = state.setdefault("place_view_picks", {}).get(key)
+        if not _saved_picks_are_valid(saved, expected_ids, requested):
+            if client is None:
+                client = _create_review_client()
+            picks = _call_place_view_model(
+                client=client,
+                model=model,
+                candidates=photos,
+                preview_paths=preview_paths,
+                requested=requested,
+                sheet_name="agency_place_views_"
+                + key.removeprefix("shoot-").replace("/", "_"),
+                task=f"place_view_pick/{key}",
+                max_attempts=model_max_attempts,
+                diagnostics=diagnostics,
+                on_model=record_model,
+            )
+            saved = {
+                "photo_ids": expected_ids,
+                "requested": requested,
+                "picks": picks,
+            }
+            state["place_view_picks"][key] = saved
+            save_checkpoint(state)
+        return saved["picks"]
+
+    for index, shoot in enumerate(shoots, start=1):
+        base = balance.place_view_count(len(shoot))
+        shoot_candidates = [
+            by_id[photo_id]
+            for photo_id in shoot
+            if provisional_decisions[photo_id].technical_score
+            >= minimum_technical_score
+        ]
+        if not base or not shoot_candidates:
+            continue
+        getty_count = sum(
+            provisional_decisions[photo_id].selected_agency == "getty"
+            for photo_id in shoot
+        )
+        minimum_count = balance.minimum_getty_count(len(shoot))
+        requested = base + max(0, minimum_count - getty_count)
+        picks = _pick_shoot_place_views(
+            shoot_candidates, requested, f"shoot-{index:04d}", saved_or_new_picks
+        )
+        for rank, pick in enumerate(picks):
+            photo_id = pick["photo_id"]
+            previous = provisional_decisions[photo_id]
+            if previous.selected_agency != "getty":
+                # Picks after the base number only fill up to the minimum.
+                if rank >= base and getty_count >= minimum_count:
+                    continue
+                provisional_decisions[photo_id] = replace(
+                    previous,
+                    selected_agency="getty",
+                    differentiated=True,
+                    reason=pick["reason"][:500],
+                )
+                getty_count += 1
+                record_move(photo_id, "place_view")
+            place_views.add(photo_id)
+
     candidates = [
         by_id[item.photo_id]
         for item in results
@@ -561,6 +672,7 @@ def review_agency_assignments(
                 provisional_decisions=provisional_decisions,
                 preferred_per_sequence=preferred_per_sequence,
                 maximum_per_sequence=maximum_per_sequence,
+                periods=periods,
                 task="agency_finalist/global",
                 max_attempts=model_max_attempts,
                 diagnostics=diagnostics,
@@ -577,6 +689,62 @@ def review_agency_assignments(
             state,
             maximum_per_sequence,
         )
+
+    scores = {
+        photo_id: (decision.getty_score, decision.technical_score)
+        for photo_id, decision in final_decisions.items()
+    }
+
+    def getty_ids() -> list[str]:
+        return [
+            photo_id
+            for photo_id in photo_ids
+            if final_decisions[photo_id].selected_agency == "getty"
+        ]
+
+    def move_out(moved: list[str], rule: str) -> None:
+        for photo_id in moved:
+            final_decisions[photo_id] = replace(
+                final_decisions[photo_id],
+                selected_agency="adobe_shutterstock",
+                differentiated=False,
+            )
+            record_move(photo_id, rule)
+
+    # Decided once, from the photos still at Getty after the duplicate check.
+    first_views = priority_place_views(
+        photo_ids=photo_ids,
+        getty_ids=getty_ids(),
+        facts=facts,
+        scores=scores,
+        place_views=place_views,
+        maximum=balance.maximum_per_location,
+        radius_meters=balance.location_radius_meters,
+    )
+    move_out(
+        over_location_limit(
+            photo_ids=photo_ids,
+            getty_ids=getty_ids(),
+            facts=facts,
+            periods=periods,
+            scores=scores,
+            place_views=first_views,
+            maximum=balance.maximum_per_location,
+            radius_meters=balance.location_radius_meters,
+        ),
+        "location_limit",
+    )
+    move_out(
+        over_maximum_share(
+            photo_ids=photo_ids,
+            shoots=shoots,
+            getty_ids=set(getty_ids()),
+            scores=scores,
+            place_views=first_views,
+            settings=balance,
+        ),
+        "maximum_share",
+    )
     state["final"] = {
         photo_id: decision.to_dict()
         for photo_id, decision in final_decisions.items()
@@ -597,16 +765,22 @@ def review_agency_assignments(
         ),
         "final_getty_count": final_getty_count,
         "final_getty_ratio": round(final_getty_count / len(results), 4),
-        "target_getty_ratio": target_getty_ratio,
-        "target_reached": final_getty_count / len(results) >= target_getty_ratio,
-        "target_enforced": False,
+        "shoots": len(shoots),
+        "balance_moves": move_counts,
+        "photos_without_position": sum(
+            facts[photo_id].position is None for photo_id in photo_ids
+        ),
         "reported_models": list(reported_models),
     }
     save_checkpoint(state)
     if set(final_decisions) != set(by_id):
         raise RuntimeError("Agency review did not return a decision for every photo")
     return [
-        _apply_decision(item, final_decisions[item.photo_id])
+        _apply_decision(
+            item,
+            final_decisions[item.photo_id],
+            balance_moves.get(item.photo_id, []),
+        )
         for item in results
     ]
 
@@ -876,6 +1050,7 @@ def _call_dedup_model(
     provisional_decisions: dict[str, AgencyReviewDecision],
     preferred_per_sequence: int,
     maximum_per_sequence: int,
+    periods: dict[str, tuple[int, int]] | None = None,
     task: str = "agency_finalist",
     max_attempts: int = DEFAULT_MODEL_MAX_ATTEMPTS,
     diagnostics: FailureCallback | None = None,
@@ -954,6 +1129,7 @@ def _call_dedup_model(
         provisional_decisions=provisional_decisions,
         proposed=proposed,
         maximum_per_sequence=maximum_per_sequence,
+        periods=periods,
         task=f"{task}/confirmation",
         max_attempts=max_attempts,
         diagnostics=diagnostics,
@@ -970,6 +1146,7 @@ def _confirm_global_duplicate_groups(
     provisional_decisions: dict[str, AgencyReviewDecision],
     proposed: list[AgencyDedupDecision],
     maximum_per_sequence: int,
+    periods: dict[str, tuple[int, int]] | None = None,
     task: str = "agency_finalist/confirmation",
     max_attempts: int = DEFAULT_MODEL_MAX_ATTEMPTS,
     diagnostics: FailureCallback | None = None,
@@ -977,55 +1154,129 @@ def _confirm_global_duplicate_groups(
 ) -> list[AgencyDedupDecision]:
     by_id = {item.photo_id: item for item in candidates}
     order = {item.photo_id: index for index, item in enumerate(candidates)}
-    by_sequence: dict[str, list[str]] = {}
-    for decision in proposed:
-        if not decision.sequence_id.startswith("unique-"):
-            by_sequence.setdefault(decision.sequence_id, []).append(decision.photo_id)
-    final = {decision.photo_id: decision for decision in proposed}
-    for sequence_id, photo_ids in by_sequence.items():
-        if len(photo_ids) < 2:
-            continue
-        same_sequence, keep_photo_ids, reason = _call_duplicate_confirmation_model(
+
+    def rank(photo_id: str) -> tuple[int, int, int]:
+        decision = provisional_decisions[photo_id]
+        return (decision.getty_score, decision.technical_score, -order[photo_id])
+
+    def confirm(photo_ids: list[str], name: str) -> tuple[bool, list[str], str]:
+        return _call_duplicate_confirmation_model(
             client=client,
             model=model,
             group=[by_id[photo_id] for photo_id in photo_ids],
             preview_paths=preview_paths,
             provisional_decisions=provisional_decisions,
             maximum_per_sequence=maximum_per_sequence,
-            task=f"{task}/{sequence_id}",
+            task=f"{task}/{name}",
             max_attempts=max_attempts,
             diagnostics=diagnostics,
             on_model=on_model,
         )
-        if not same_sequence:
-            for photo_id in photo_ids:
-                final[photo_id] = AgencyDedupDecision(
-                    photo_id=photo_id,
-                    sequence_id=f"unique-{photo_id}",
+
+    by_sequence: dict[str, list[str]] = {}
+    for decision in proposed:
+        by_sequence.setdefault(decision.sequence_id, []).append(decision.photo_id)
+    final = {decision.photo_id: decision for decision in proposed}
+    number = 0
+    for sequence_id, photo_ids in by_sequence.items():
+        if len(photo_ids) < 2:
+            continue
+        # Photos of different periods are never duplicates of each other.
+        parts: dict[tuple[int, int] | None, list[str]] = {}
+        for photo_id in sorted(photo_ids, key=order.__getitem__):
+            parts.setdefault(periods[photo_id] if periods else None, []).append(
+                photo_id
+            )
+        for part in parts.values():
+            if len(part) < 2:
+                final[part[0]] = AgencyDedupDecision(
+                    photo_id=part[0],
+                    sequence_id=f"unique-{part[0]}",
                     keep_getty=True,
                     duplicate_of=None,
-                    reason=reason,
+                    reason="No repeated photo in the same period",
                 )
-            continue
-        keep = set(keep_photo_ids)
-        winner = max(
-            keep,
-            key=lambda photo_id: (
-                provisional_decisions[photo_id].getty_score,
-                provisional_decisions[photo_id].technical_score,
-                -order[photo_id],
-            ),
-        )
-        for photo_id in photo_ids:
-            kept = photo_id in keep
-            final[photo_id] = AgencyDedupDecision(
-                photo_id=photo_id,
-                sequence_id=sequence_id,
-                keep_getty=kept,
-                duplicate_of=None if kept else winner,
-                reason=reason,
-            )
+                continue
+            number += 1
+            # The number keeps it apart from the other parts and "unique-" ids.
+            for decision in _confirm_duplicate_part(
+                part,
+                f"group-{number:03d}-{sequence_id}",
+                confirm=confirm,
+                rank=rank,
+                order=order,
+            ):
+                final[decision.photo_id] = decision
     return [final[item.photo_id] for item in candidates]
+
+
+def _confirm_duplicate_part(
+    photo_ids: list[str],
+    part_id: str,
+    *,
+    confirm: Callable[[list[str], str], tuple[bool, list[str], str]],
+    rank: Callable[[str], tuple[int, int, int]],
+    order: dict[str, int],
+) -> list[AgencyDedupDecision]:
+    """Confirm one group of one period without a request above the photo limit.
+
+    A larger part is confirmed in pieces, then once more among the photos kept
+    from the pieces that were duplicates. Should those still not fit in one
+    request, the same is repeated while it removes photos.
+    """
+    sequences: dict[str, str] = {}
+    duplicate_of: dict[str, str] = {}
+    reasons: dict[str, str] = {}
+    pool = photo_ids
+    round_number = 0
+    while True:
+        round_number += 1
+        piece_count = math.ceil(len(pool) / CONFIRMATION_MAXIMUM_PHOTOS)
+        size, larger_pieces = divmod(len(pool), piece_count)
+        survivors: list[str] = []
+        start = 0
+        for number in range(1, piece_count + 1):
+            end = start + size + (number <= larger_pieces)
+            piece = pool[start:end]
+            start = end
+            name = (
+                part_id
+                if round_number == 1 and piece_count == 1
+                else f"{part_id}/round-{round_number}-piece-{number:02d}"
+            )
+            same_sequence, keep, reason = confirm(piece, name)
+            for photo_id in piece:
+                reasons[photo_id] = reason
+                sequences[photo_id] = (
+                    name if same_sequence else f"unique-{photo_id}"
+                )
+            if same_sequence:
+                winner = max(keep, key=rank)
+                survivors.extend(keep)
+                duplicate_of.update(
+                    {photo_id: winner for photo_id in piece if photo_id not in keep}
+                )
+        # One piece in the first round is already the whole part.
+        done = piece_count == 1 or len(survivors) < 2
+        if done or (round_number > 1 and len(survivors) == len(pool)):
+            break
+        pool = sorted(survivors, key=order.__getitem__)
+
+    decisions: list[AgencyDedupDecision] = []
+    for photo_id in photo_ids:
+        kept = photo_id
+        while kept in duplicate_of:
+            kept = duplicate_of[kept]
+        decisions.append(
+            AgencyDedupDecision(
+                photo_id=photo_id,
+                sequence_id=sequences[kept],
+                keep_getty=kept == photo_id,
+                duplicate_of=None if kept == photo_id else kept,
+                reason=reasons[photo_id],
+            )
+        )
+    return decisions
 
 
 def _call_duplicate_confirmation_model(
@@ -1104,11 +1355,191 @@ def _call_duplicate_confirmation_model(
         )
 
 
+def _pick_shoot_place_views(
+    candidates: list[JobPhotoResult],
+    requested: int,
+    shoot_id: str,
+    pick: Callable[[str, list[JobPhotoResult], int], list[dict[str, str]]],
+) -> list[dict[str, str]]:
+    """Pick a shoot's place views without a request above the candidate limit.
+
+    A larger shoot is picked in groups, then once more from the groups' picks.
+    That last reply is the shoot's result.
+    """
+    pool = candidates
+    round_number = 0
+    while len(pool) > PLACE_VIEW_MAXIMUM_CANDIDATES:
+        round_number += 1
+        group_count = math.ceil(len(pool) / PLACE_VIEW_MAXIMUM_CANDIDATES)
+        per_group = max(
+            1, min(requested, PLACE_VIEW_MAXIMUM_CANDIDATES // group_count)
+        )
+        size, larger_groups = divmod(len(pool), group_count)
+        picked: set[str] = set()
+        start = 0
+        for number in range(1, group_count + 1):
+            end = start + size + (number <= larger_groups)
+            key = f"{shoot_id}/round-{round_number}-group-{number:02d}"
+            picked.update(
+                item["photo_id"] for item in pick(key, pool[start:end], per_group)
+            )
+            start = end
+        # Back in job order, whatever order the groups ranked them in.
+        pool = [item for item in pool if item.photo_id in picked]
+    if not pool:
+        return []
+    return pick(shoot_id, pool, requested)
+
+
+def _call_place_view_model(
+    *,
+    client,
+    model: str,
+    candidates: list[JobPhotoResult],
+    preview_paths: dict[str, Path],
+    requested: int,
+    sheet_name: str,
+    task: str = "place_view_pick",
+    max_attempts: int = DEFAULT_MODEL_MAX_ATTEMPTS,
+    diagnostics: FailureCallback | None = None,
+    on_model: ModelNameCallback | None = None,
+) -> list[dict[str, str]]:
+    metadata = [
+        {
+            "photo_id": item.photo_id,
+            "title": item.title,
+            "description": item.description,
+        }
+        for item in candidates
+    ]
+    content: list[dict] = [
+        {
+            "type": "text",
+            "text": (
+                f"Pick at most {requested} place views from this shoot, best "
+                "first. Each contact-sheet thumbnail is labeled with its "
+                "PHOTO_ID. Compare every candidate across every sheet:\n"
+                + json.dumps(metadata, ensure_ascii=False)
+            ),
+        }
+    ]
+    sheets = _create_global_contact_sheets(
+        candidates,
+        preview_paths,
+        name=sheet_name,
+    )
+    for sheet_index, sheet_path in enumerate(sheets, start=1):
+        content.extend(
+            [
+                {"type": "text", "text": f"CONTACT_SHEET: {sheet_index}"},
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:image/jpeg;base64,{encode_image_to_base64(sheet_path)}"
+                    },
+                },
+            ]
+        )
+    expected_ids = [item.photo_id for item in candidates]
+    with _name_failed_photos("the place-view pick", candidates):
+        return call_structured_completion(
+            client=client,
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": _build_place_view_system_prompt(requested),
+                },
+                {"role": "user", "content": content},
+            ],
+            response_format=_place_view_response_format(requested),
+            parser=lambda data: _parse_place_views(data, expected_ids, requested),
+            task=task,
+            max_attempts=max_attempts,
+            on_failure=diagnostics,
+            on_model=on_model,
+        )
+
+
+def _build_place_view_system_prompt(maximum_picks: int) -> str:
+    return f"""
+You are choosing place views for a stock agency from the photographs of one
+shoot. This is a separate step from the general Getty eligibility review: its
+requirements for mood, rarity or distinctive interpretation don't apply here.
+
+- Choose the photographs that most clearly show the place to someone who has
+  never been there.
+- City, skyline and landmark views come first. Pick a landscape only when there
+  is no suitable city, skyline or landmark view.
+- An ordinary clear daytime view is fine. Mood and rarity aren't needed.
+- Each pick must show something different from the other picks. Never pick two
+  views of the same subject.
+- Never pick a photograph with a clearly posed person: someone facing or looking
+  at the camera, smiling for it, or posing as the main subject.
+- Do not judge market demand, sales potential, popularity or fame.
+- Visible evidence is authoritative. Titles and descriptions are supporting
+  context only.
+- Return at most {maximum_picks}, best first. Return fewer, or none, when fewer
+  photographs are suitable.
+
+Return valid JSON only:
+{{
+  "picks": [
+    {{"photo_id": "photo-id", "reason": "short visible-evidence reason"}}
+  ]
+}}
+
+Use only supplied PHOTO_IDs, each at most once. Return {{"picks": []}} when no
+photograph is suitable. Return no markdown or extra text.
+""".strip()
+
+
+def _parse_place_views(
+    data: dict, expected_ids: list[str], maximum_picks: int
+) -> list[dict[str, str]]:
+    raw_picks = data.get("picks")
+    if not isinstance(raw_picks, list):
+        raise ValueError("Place-view response must contain a picks array")
+    if len(raw_picks) > maximum_picks:
+        raise ValueError(f"Return at most {maximum_picks} picks")
+    picks: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw in raw_picks:
+        if not isinstance(raw, dict):
+            raise ValueError("Each place-view pick must be an object")
+        photo_id = str(raw.get("photo_id") or "").strip()
+        if photo_id not in expected_ids or photo_id in seen:
+            raise ValueError(f"Unexpected or duplicate place-view photo_id: {photo_id}")
+        reason = str(raw.get("reason") or "").strip()
+        if not reason:
+            raise ValueError(f"Place-view reason is missing for {photo_id}")
+        picks.append({"photo_id": photo_id, "reason": reason})
+        seen.add(photo_id)
+    return picks
+
+
+def _saved_picks_are_valid(
+    saved: object, expected_ids: list[str], requested: int
+) -> bool:
+    if (
+        not isinstance(saved, dict)
+        or saved.get("photo_ids") != expected_ids
+        or saved.get("requested") != requested
+    ):
+        return False
+    try:
+        _parse_place_views(saved, expected_ids, requested)
+    except ValueError:
+        return False
+    return True
+
+
 def _create_global_contact_sheets(
     candidates: list[JobPhotoResult],
     preview_paths: dict[str, Path],
     *,
     maximum_per_sheet: int = 20,
+    name: str = "agency_global_finalists",
 ) -> list[Path]:
     columns = 4
     cell_width = 400
@@ -1148,7 +1579,7 @@ def _create_global_contact_sheets(
                 fill="black",
                 font=font,
             )
-        path = output_folder / f"agency_global_finalists_{sheet_index:02d}.jpg"
+        path = output_folder / f"{name}_{sheet_index:02d}.jpg"
         sheet.save(path, "JPEG", quality=90)
         paths.append(path)
     return paths
@@ -1160,7 +1591,7 @@ def _build_dedup_system_prompt(
 ) -> str:
     return f"""
 You are performing duplicate-only curation of Getty-qualified photographs.
-Every supplied image has already passed hard technical and Getty-merit gates.
+Every supplied image has already been accepted as a Getty candidate.
 Do not rescore agency eligibility and do not demote an image merely because an
 unrelated photograph is stronger.
 
@@ -1823,7 +2254,9 @@ def _aggregate_decisions(
 
 
 def _apply_decision(
-    result: JobPhotoResult, decision: AgencyReviewDecision
+    result: JobPhotoResult,
+    decision: AgencyReviewDecision,
+    balance_rules: Iterable[str] = (),
 ) -> JobPhotoResult:
     editorial = result.editorial
     if decision.selected_agency == "getty":
@@ -1836,10 +2269,15 @@ def _apply_decision(
             if editorial
             else "agency:adobe_shutterstock"
         )
+    # Before the free text, so that shortening the reason can't remove them.
+    moves = "".join(
+        f"balance:{rule} moved {'in' if rule == 'place_view' else 'out'}; "
+        for rule in balance_rules
+    )
     review_note = (
         f"agency_review:{decision.selected_agency}; technical={decision.technical_score}; "
         f"getty={decision.getty_score}; getty_usage={decision.getty_usage}; "
-        f"{decision.reason}"
+        f"{moves}{decision.reason}"
     )
     return result.model_copy(
         update={
@@ -1852,8 +2290,8 @@ def _apply_decision(
 
 
 def _normalize_checkpoint(checkpoint: dict) -> dict:
-    schema_version = checkpoint.get("schema_version")
-    if schema_version not in {5, AGENCY_REVIEW_SCHEMA_VERSION}:
+    # A review from an older version starts again, so rules are never mixed.
+    if checkpoint.get("schema_version") != AGENCY_REVIEW_SCHEMA_VERSION:
         return {"schema_version": AGENCY_REVIEW_SCHEMA_VERSION, "windows": {}}
     windows = checkpoint.get("windows")
     if not isinstance(windows, dict):
@@ -1876,14 +2314,13 @@ def _normalize_checkpoint(checkpoint: dict) -> dict:
             else {}
         ),
         **(
-            {"global_finalist": checkpoint["global_finalist"]}
-            if schema_version == AGENCY_REVIEW_SCHEMA_VERSION
-            and isinstance(checkpoint.get("global_finalist"), dict)
+            {"place_view_picks": checkpoint["place_view_picks"]}
+            if isinstance(checkpoint.get("place_view_picks"), dict)
             else {}
         ),
         **(
-            {"finalist_windows": checkpoint["finalist_windows"]}
-            if isinstance(checkpoint.get("finalist_windows"), dict)
+            {"global_finalist": checkpoint["global_finalist"]}
+            if isinstance(checkpoint.get("global_finalist"), dict)
             else {}
         ),
         **({"final": checkpoint["final"]} if isinstance(checkpoint.get("final"), dict) else {}),

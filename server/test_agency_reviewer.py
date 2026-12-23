@@ -206,7 +206,7 @@ class AgencyReviewerTests(unittest.TestCase):
             ["photo-0", "photo-1", "photo-2", "photo-3"],
         )
 
-    def test_large_schema_six_checkpoint_resumes_at_first_missing_window(self) -> None:
+    def test_large_current_checkpoint_resumes_at_first_missing_window(self) -> None:
         results = [
             result(f"photo-{index:03d}", "agency:shutterstock_editorial")
             for index in range(283)
@@ -242,7 +242,7 @@ class AgencyReviewerTests(unittest.TestCase):
 
         self.assertEqual(len(completed), 266)
         self.assertEqual(first_missing, 34)
-        self.assertEqual(state["schema_version"], 6)
+        self.assertEqual(state["schema_version"], AGENCY_REVIEW_SCHEMA_VERSION)
 
     def test_commercial_recovery_retries_malformed_json(self) -> None:
         client = MagicMock()
@@ -1142,8 +1142,8 @@ class AgencyReviewerTests(unittest.TestCase):
 
         self.assertEqual(reviewed[0].agency_instruction, "agency:shutterstock_editorial")
         self.assertEqual(saved[-1]["summary"]["final_getty_count"], 0)
-        self.assertFalse(saved[-1]["summary"]["target_reached"])
-        self.assertFalse(saved[-1]["summary"]["target_enforced"])
+        self.assertNotIn("target_getty_ratio", saved[-1]["summary"])
+        self.assertEqual(sum(saved[-1]["summary"]["balance_moves"].values()), 0)
 
     def test_finalist_review_demotes_cross_window_duplicate(self) -> None:
         results = [
@@ -1302,26 +1302,24 @@ class AgencyReviewerTests(unittest.TestCase):
             )
         )
 
-    def test_schema_five_checkpoint_reuses_scoring_but_invalidates_finalist(self) -> None:
-        checkpoint = {
-            "schema_version": 5,
-            "windows": {"window-0001": {"photo_ids": ["photo-a"]}},
-            "commercial_recovery_windows": {
-                "commercial-window-0001": {"photo_ids": ["photo-b"]}
-            },
-            "global_finalist": {"photo_ids": ["photo-a", "photo-b"]},
-            "final": {"photo-a": {}},
-        }
+    def test_checkpoints_from_older_versions_start_again(self) -> None:
+        for version in (1, 5, 6):
+            checkpoint = {
+                "schema_version": version,
+                "windows": {"window-0001": {"photo_ids": ["photo-a"]}},
+                "commercial_recovery_windows": {
+                    "commercial-window-0001": {"photo_ids": ["photo-b"]}
+                },
+                "global_finalist": {"photo_ids": ["photo-a", "photo-b"]},
+                "summary": {"reported_models": ["old"]},
+                "final": {"photo-a": {}},
+            }
 
-        normalized = _normalize_checkpoint(checkpoint)
-
-        self.assertEqual(normalized["schema_version"], AGENCY_REVIEW_SCHEMA_VERSION)
-        self.assertEqual(normalized["windows"], checkpoint["windows"])
-        self.assertEqual(
-            normalized["commercial_recovery_windows"],
-            checkpoint["commercial_recovery_windows"],
-        )
-        self.assertNotIn("global_finalist", normalized)
+            with self.subTest(version=version):
+                self.assertEqual(
+                    _normalize_checkpoint(checkpoint),
+                    {"schema_version": AGENCY_REVIEW_SCHEMA_VERSION, "windows": {}},
+                )
 
 
 if __name__ == "__main__":
